@@ -1,28 +1,23 @@
 # PROMETHEUS
 
-> *An artificial organism that learns to survive within the computational limitations of its host.*
+> *An ecological artificial-life organism that inhabits its host, adapts its biology and procedural body over time, and survives within measurable computational limits.*
 
-PROMETHEUS is a Windows desktop artificial-life organism built with **C++20**, **CMake**, **Qt 6 / QML**, and **SQLite**. A transparent, interactive companion lives on your desktop, senses host CPU and RAM conditions (or scripted synthetic telemetry curves), maintains internal biological drives (`energy`, `stress`, `health`, `curiosity`, `adaptation`), selects a deterministic `Behaviour`, converts that into a hard-capped `ComputeBudget`, and **adapts its own computational and visual workload** in real time—entering genuine low-cost dormancy under severe pressure and restoring its identity from SQLite when conditions recover.
-
-Built for the Kiroween **Frankenstein** theme: sensory monitors, brain, metabolism, bounded particle body, SQLite memory, and an expressive animated desktop shell stitched into one coherent organism.
+PROMETHEUS is a Windows desktop artificial organism built with **C++20**, **CMake**, **Qt 6 Scene Graph (`QSGGeometryNode`) / QML**, and **SQLite WAL**. Rather than acting as a static system monitor or SVG desktop pet, it perceives a 4-dimensional host ecology (`threat_pressure`, `kinetic_intensity`, `nutrient_availability`, `novelty`), separates sympathetic **arousal** (`Overdrive` / Rage Mode) from harmful **allostatic load** (stress), grows physical **hypertrophy** and **resilience** through lived workloads, specializes its constrained 4-axis traits over time, yields 0% GPU via **Adaptive Fullscreen Stealth** during saturated 3D games, and persists episodic memory and two-stage lineage rebirths across restarts.
 
 ---
 
-## Status
-
-> **Core MVP + Mate-Engine–inspired Animation & Locomotion (Phases 1–5) implemented.**
-> Process-level benchmark numbers (~50 MB idle RAM / ~1% avg CPU) remain **aspirational targets** until measured with `scripts/benchmark.ps1` on a documented machine. Official Kiroween rules remain **unverified** (see [prometheus-docs/hackathon-checklist.md](prometheus-docs/hackathon-checklist.md)).
+## Status (`kContractVersion = 3`, SQLite Schema v2)
 
 | Area | Status | Notes |
 |---|---|---|
-| Shared contracts (`include/prometheus/common/`) | Implemented (`kContractVersion = 2`) | Frozen value-type structs (`HostObservation`, `OrganismState`, `ComputeBudget`, `OrganismSnapshot`, `Behaviour`, `QualityTier`) |
-| Sensory (`src/sensory/`, `src/platform/windows/`) | Implemented | Real Win32 PDH CPU + `GlobalMemoryStatusEx` RAM (`valid=false` on missing/first read), `SensorWorker`, `SyntheticProvider` |
-| Brain (`src/brain/`) | Implemented | Asymmetric `EmaFilter`, `PressureEstimator`, `HomeostasisEngine`, deterministic `BehaviourFSM` |
-| Metabolism (`src/metabolism/`) | Implemented | Asymmetric degrade/recover `QualityTier` (0–4), `--fixed-tier N` benchmark mode, unconditional `HardLimits` clamp |
-| Body (`src/body/`) | Implemented | Fixed-capacity `ParticleSystem` (`HARD_MAX_PARTICLES = 1000`, O(1) swap-with-last, zero hot-path alloc) |
-| Memory (`src/memory/`) | Implemented | Versioned SQLite identity & checkpoints (`prometheus.db`), atomic transitions, NaN/Inf sanitization |
-| Runtime & UI (`src/core/`, `src/ui/`, `resources/qml/`) | Implemented | `SimulationThread`, `OrganismViewModel`, `LocomotionEngine`, `Main.qml`, `AnimationLayer.qml`, `CharacterPanel.qml` |
-| Validation & Demo Tooling (`scripts/`, `tests/`) | Implemented | 145 passing unit tests (`ctest`); `scripts/benchmark.ps1` & `scripts/demo-stress.ps1` ready (formal runs TBD) |
+| Shared contracts (`include/prometheus/common/`) | Implemented (`kContractVersion = 3`) | `HostObservation`, `EcologicalSignals`, `OrganismState`, `MorphologyParams`, `ComputeBudget`, `OrganismSnapshot`, `EcologyMemory` |
+| Perception (`src/sensory/`, `src/platform/windows/`) | Implemented | Win32 PDH CPU, RAM commit & hard page faults, PDH GPU 3D/Compute + DXGI VRAM, `SelfMonitor`, `GetLastInputInfo`, fullscreen & context classification, `SyntheticProvider` (`gaming-surge`, `gaming-stealth`, `memory-leak`, `nocturnal-idle`, `gpu-missing`) |
+| Biology (`src/biology/`) | Implemented | Deterministic sub-stepped `BiologyEngine` (`energy_reserve`, `stamina`, `fatigue`, `arousal`, `allostatic_load`, `integrity`, `hypertrophy`, `resilience`, `MorphologyParams`) |
+| Brain (`src/brain/`) | Implemented | 4D `EcologicalClassifier` with habituation, `EmaFilter`, Two-Layer `BehaviourArbiter` (Survival Shield + Utility Arbiter with `Overdrive` & `Foraging`) |
+| Resource Management (`src/metabolism/`) | Implemented | `Metabolism` with `RenderMode::Stealth` / `CornerBadge`, Self-Overhead Guard, asymmetric pacing, unconditional `HardLimits` |
+| Embodiment (`src/body/`, `src/ui/`, `resources/qml/`) | Implemented | C++ `MorphologyRig` (`Quadruped`, `Biped`, `SymbiontCore`), `ParticleSystem`, batched `QSGGeometryNode` (`OrganismBodyItem`), `LocomotionEngine`, `Main.qml`, `ArchetypePanel.qml` |
+| Memory & Evolution (`src/memory/`) | Implemented | SQLite Schema v2 (v1→v2 migration, 256-entry `episodes` ring buffer, `lineage_archive`), `EvolutionEngine` (constrained traits $\sum t_i \le 2.0$, Stage 2 `CellularRebirth`) |
+| Validation (`tests/`, `scripts/`) | Verified | **52/52 GoogleTest suites passing** (`ctest --preset windows-mingw-debug`); formal multi-run `scripts/benchmark.ps1` archival `TBD` |
 
 ---
 
@@ -57,33 +52,31 @@ See [NORTHSTAR.md](NORTHSTAR.md) for the full thesis and decision filter.
                             Telemetry   events, checkpoints                (view-layer only)  CharacterPanel
 ```
 
-- **Sensory (`src/sensory/`, `src/platform/windows/`):** collects and normalizes host observations with explicit `valid` flags and `steady_clock` timestamps.
-- **Brain (`src/brain/`):** pure C++20 `PressureEstimator`, `HomeostasisEngine`, and `BehaviourFSM` (`Dormant`, `Resting`, `Idle`, `Observing`, `Exploring`, `Stressed`).
-- **Metabolism (`src/metabolism/`):** maps `(Behaviour, smoothedPressure)` to `QualityTier` (0–4) and clamps `ComputeBudget` to `HardLimits`.
-- **Body (`src/body/`):** runs a fixed-capacity particle pool inside `budget.max_particles`.
-- **Memory (`src/memory/`):** persists organism identity, events, and checkpoints to SQLite on transitions, periodically, and on shutdown.
+- **Perception (`src/sensory/`, `src/platform/windows/`):** collects host CPU, RAM commit & page faults, optional GPU/VRAM, self-overhead, battery, user idle cadence, and fullscreen context with explicit `Metric<T>{value, valid}` flags and `steady_clock` timestamps.
+- **Biology (`src/biology/`):** pure C++20 `BiologyEngine` integrating fast physiology (`energy_reserve`, `stamina`, `fatigue`, `arousal`, `allostatic_load`, `integrity`) and slow morphology (`hypertrophy`, `resilience`).
+- **Brain (`src/brain/`):** pure C++20 `EcologicalClassifier` (4D ecological umwelt) and Two-Layer `BehaviourArbiter` (`Dormant`, `Stressed`, `Recovering`, `Foraging`, `Idle`, `Observing`, `Exploring`, `Overdrive`).
+- **Metabolism (`src/metabolism/`):** maps ecological signals, physiology, and fullscreen state into `QualityTier`, `RenderMode` (`Full`, `Reduced`, `CornerBadge`, `Stealth`, `DormantFrozen`), and `HardLimits`.
+- **Body & UI (`src/body/`, `src/ui/`, `resources/qml/`):** `MorphologyRig`, `ParticleSystem`, `OrganismBodyItem` (`QSGGeometryNode`), `LocomotionEngine`, `Main.qml`, and `ArchetypePanel.qml`.
+- **Memory (`src/memory/`):** `EvolutionEngine` and SQLite Schema v2 persistence (`MemoryManager` + async worker).
 - **Core (`src/core/`):** `RuntimeCoordinator`, `RuntimeScheduler`, and `SimulationThread` publish immutable `OrganismSnapshot` instances via queued signals.
-- **UI (`src/ui/`, `resources/qml/`):** `OrganismViewModel`, `LocomotionEngine`, `AnimationLayer.qml`, `CharacterPanel.qml`, and `Main.qml` render snapshots and view-layer animations without touching simulation internals.
 
 ---
 
-## Desktop Animations, Characters & Controls
+## Procedural Body, Stealth & Controls
 
-Inspired by [`shinyflvre/Mate-Engine`](https://github.com/shinyflvre/Mate-Engine) (`AvatarAnimatorController`, `AvatarLocomotionController`, `AvatarSwayController`, `AvatarMouseTracking`, `AvatarHideHandler`, `AvatarTaskbarController`), PROMETHEUS couples interactive desktop animations directly to `Behaviour` and `QualityTier` (documented in [prometheus-docs/animation-spec.md](prometheus-docs/animation-spec.md)):
-
-- **State-driven postures & reactions:** `animState` (`Behaviour × QualityTier`), `animPulse` pressure-spike flinch, exploration dance pulse (`explore_full`), stress tremor, idle micro-animations, and greyscale `Dormant` breathing.
-- **Autonomous desktop walking (`LocomotionEngine`):** patrols across the desktop work area (`IdleWander` at Tier ≥ 2, `ExplorePatrol` scaled by `QualityTier` and `curiosity`), reverses at monitor borders, pauses on pointer hover or open panels, and halts in `Dormant`, `Stressed`, and `Resting`.
-- **Moving gait & character personalities:** procedural stride bounce, forward lean, waddle, bottom-anchored squash-and-stretch, directional left/right flip, ground contact shadow, and trailing particle wake tailored per built-in character (**Ember Cat**, **Aegis Owl**, **Spark Fox**, **Atlas Bot**, **Nova Slime**) or custom dropped `.svg`/`.png`/`.jpg`/`.webp` assets.
-- **Desktop interactions:** damped spring-pendulum drag sway, monitor-edge peek snap/unsnap (`edgePeekSide`), taskbar-edge sitting (`isSitting`), and cursor gaze tracking in `Observing` / `Idle`.
+- **Genesis Archetypes & Procedural Rig:** Choose between **Quadruped Sentinel**, **Biped Vanguard**, or **Symbiont Core** (`[C]`), rendered via batched `QSGGeometryNode` triangles and real `ParticleSystem` physics (`MorphologyRig` + `OrganismBodyItem`).
+- **Rage Mode (`Overdrive`) & Adaptive Fullscreen Stealth:** High `kinetic_intensity` with healthy internal reserves triggers an aggressive crouched stance, dorsal ridges, and core glow until `stamina` exhausts into `Recovering`. Under exclusive fullscreen or GPU `>= 85%`, `RenderMode::Stealth` suspends rendering (`0%` GPU draw) while C++ biology keeps running and reveals post-battle hypertrophy on return.
+- **Autonomous desktop locomotion (`LocomotionEngine`):** patrols across the desktop work area scaled by `QualityTier`, `fatigue`, and `arousal`, supports damped drag spring sway, monitor edge-peek, taskbar sitting, and cursor gaze.
 
 ### Keyboard & Mouse Controls
 
 | Input | Action |
 |---|---|
-| **Left-drag** | Reposition organism anywhere on screen (with spring-damped inertia sway, edge-peek near left/right monitor borders, and taskbar sitting near the bottom edge) |
-| **`C`** or hover **`Chars [C]`** pill | Open/close **Character Selector** (`CharacterPanel.qml`) or drop a custom local image |
+| **Left-drag** | Reposition organism anywhere on screen (with spring sway, edge-peek, and taskbar sitting) |
+| **`C`** or hover **`Form [C]`** pill | Open/close **Archetype & Trait Inspector** (`ArchetypePanel.qml`) |
 | **`M`** or hover **`Move [M]`** pill | Toggle autonomous desktop walking on/off (persisted via `QSettings`) |
-| **`D`** or **Right-click** | Toggle **Developer Diagnostics Panel** (Organism drives, Animation/Locomotion state, Host telemetry, Runtime Hz, `LIVE`/`SYNTHETIC` badge) |
+| **`D`** or **Right-click** | Toggle **Developer Diagnostics Panel** (Physiology, Morphology, 4D Ecology, Host & Self telemetry) |
+| **`Q`** or hover **`Quit`** pill | Exit PROMETHEUS cleanly |
 | **`Esc`** | Close open overlay panels |
 
 ---
@@ -101,7 +94,7 @@ cmake --build --preset windows-mingw-debug
 ctest --preset windows-mingw-debug --output-on-failure
 
 # Launch interactive desktop organism (or double-click run.bat)
-.\run.bat --synthetic
+.\run.bat --synthetic --synthetic-curve gaming-surge
 ```
 
 ### MSVC Kit
@@ -114,7 +107,8 @@ ctest --preset windows-msvc-debug --output-on-failure
 
 ### Runtime Flags & Validation Scripts
 
-- `--synthetic` — use scripted `SyntheticProvider` telemetry (displays `SYNTHETIC` badge in UI).
+- `--synthetic` — use scripted `SyntheticProvider` telemetry (displays `[SYN]` badge in UI).
+- `--synthetic-curve <name>` — select scripted curve (default `gaming-surge`; also `gaming-stealth`, `memory-leak`, `nocturnal-idle`, `ramp-up`, `plateau-high`, etc.).
 - `--fixed-tier <0..4>` — pin `Metabolism` to a constant `QualityTier` for fixed-complexity benchmark baselines.
 - `.\scripts\benchmark.ps1` — process CPU / working-set harness comparing adaptive vs. fixed-complexity runs (`REQ-BENCH-01`).
 - `.\scripts\demo-stress.ps1` — structured Survival Test demonstration script using bounded `scripts\stress-worker.ps1`.
@@ -129,11 +123,11 @@ Prometheus/
 ├── README.md  NORTHSTAR.md  AGENTCONTEXT.md  DEVCONTEXT.md  CONTRIBUTING.md
 ├── .kiro/                  # Kiro steering, specs, and workflow hooks
 ├── prometheus-docs/        # Architecture, contracts, model, animation spec, methodology, roadmap
-├── include/prometheus/     # Public module headers (common/, brain/, metabolism/, body/, sensory/, memory/, core/, ui/, platform/windows/)
+├── include/prometheus/     # Public module headers (common/, biology/, brain/, metabolism/, body/, sensory/, memory/, core/, ui/, platform/windows/)
 ├── src/                    # C++20 implementations matching include/prometheus/ + app/main.cpp
-├── resources/              # QML views (Main.qml, AnimationLayer.qml, CharacterPanel.qml) and character SVGs
+├── resources/qml/          # QML views (Main.qml, ArchetypePanel.qml)
 ├── scripts/                # PowerShell benchmark & Survival Test stress scripts
-└── tests/                  # GoogleTest suites (brain, body, metabolism, memory, ui)
+└── tests/                  # GoogleTest suites (sensory, biology, brain, body, metabolism, memory, ui)
 ```
 
 ---

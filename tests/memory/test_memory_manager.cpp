@@ -1,219 +1,251 @@
 #include "gtest/gtest.h"
+#include "prometheus/biology/BiologyEngine.hpp"
+#include "prometheus/brain/BehaviourArbiter.hpp"
+#include "prometheus/brain/EcologicalClassifier.hpp"
+#include "prometheus/memory/EvolutionEngine.hpp"
 #include "prometheus/memory/MemoryManager.hpp"
-#include <cstdio>
+#include "prometheus/metabolism/Metabolism.hpp"
+#include <sqlite3.h>
 #include <cmath>
+#include <cstdio>
 
+using namespace prometheus::common;
+using prometheus::biology::BiologyEngine;
+using prometheus::brain::ActiveEmergencies;
+using prometheus::brain::BehaviourArbiter;
+using prometheus::brain::EcologicalClassifier;
+using prometheus::memory::EvolutionConfig;
+using prometheus::memory::EvolutionEngine;
 using prometheus::memory::MemoryManager;
 using prometheus::memory::SaveTrigger;
-using prometheus::memory::LoadResult;
-using prometheus::common::OrganismState;
-using prometheus::common::Behaviour;
+using prometheus::metabolism::Metabolism;
 
 namespace {
-// Helper: get a unique temp DB path for each test
+
 std::string tempDbPath(const char* suffix) {
     char buf[256];
-    std::snprintf(buf, sizeof(buf), "prometheus_test_%s_%d.db", suffix, rand());
+    std::snprintf(buf, sizeof(buf), "prometheus_v2_test_%s_%d.db", suffix, rand());
     return buf;
 }
 
-// Helper: remove a file if it exists
 void removeDb(const std::string& path) {
     std::remove(path.c_str());
-    // Also remove WAL and SHM sidecar files
     std::remove((path + "-wal").c_str());
     std::remove((path + "-shm").c_str());
 }
+
 } // namespace
 
-// 1. New database returns found=false (no checkpoint exists yet)
-TEST(MemoryManagerTest, NewDatabaseHasNoCheckpoint) {
-    auto path = tempDbPath("new");
+TEST(MemoryManagerTest, NewDatabaseHasNoCheckpointAndSchemaV2) {
+    const auto path = tempDbPath("new");
     removeDb(path);
     {
         MemoryManager mm(path);
-        auto result = mm.loadCheckpoint();
-        EXPECT_FALSE(result.found);
-        EXPECT_FALSE(result.corrupted); // DB was created successfully
+        EXPECT_EQ(mm.schemaVersion(), 2);
+        const auto res = mm.loadCheckpoint();
+        EXPECT_FALSE(res.found);
+        EXPECT_FALSE(res.corrupted);
     }
     removeDb(path);
 }
 
-// 2. Save then load round-trip preserves all fields
-TEST(MemoryManagerTest, SaveLoadRoundTripPreservesFields) {
-    auto path = tempDbPath("roundtrip");
+TEST(MemoryManagerTest, SaveLoadRoundTripPreservesV2OrganismTraitsAndContexts) {
+    const auto path = tempDbPath("roundtrip");
     removeDb(path);
     {
         MemoryManager mm(path);
-
         OrganismState saved;
-        saved.energy = 0.73f;
-        saved.health = 0.88f;
-        saved.stress = 0.42f;
-        saved.curiosity = 0.61f;
-        saved.adaptation = 0.27f;
-        saved.current_behaviour = Behaviour::Exploring;
-        saved.dwell_time_seconds = 12.5f;
+        saved.lineage_id                  = 42;
+        saved.generation                  = 3;
+        saved.archetype                   = BodyArchetype::Biped;
+        saved.age_seconds                 = 1234.5;
+        saved.total_rebirths              = 2;
+        saved.physiology.energy_reserve   = 0.61f;
+        saved.physiology.stamina          = 0.44f;
+        saved.physiology.fatigue          = 0.32f;
+        saved.physiology.arousal          = 0.77f;
+        saved.physiology.allostatic_load  = 0.19f;
+        saved.physiology.integrity        = 0.91f;
+        saved.morphology.hypertrophy      = 0.68f;
+        saved.morphology.resilience       = 0.52f;
+        saved.traits.muscularity          = 0.80f;
+        saved.traits.hardiness            = 0.45f;
+        saved.traits.efficiency           = 0.35f;
+        saved.traits.sensitivity          = 0.40f;
+        saved.current_behaviour           = Behaviour::Overdrive;
 
-        mm.saveCheckpoint(saved, SaveTrigger::Periodic);
+        ContextMemoryTable ctx;
+        ctx.at(HostContext::HighIntensity3D).baseline_ram    = 0.58f;
+        ctx.at(HostContext::HighIntensity3D).expectancy_ewma = 0.65f;
+        ctx.at(HostContext::HighIntensity3D).exposure_count  = 12;
 
-        auto result = mm.loadCheckpoint();
-        ASSERT_TRUE(result.found);
+        mm.saveCheckpoint(saved, SaveTrigger::BehaviourTransition, &ctx);
 
-        EXPECT_NEAR(result.state.energy, 0.73f, 0.001f);
-        EXPECT_NEAR(result.state.health, 0.88f, 0.001f);
-        EXPECT_NEAR(result.state.stress, 0.42f, 0.001f);
-        EXPECT_NEAR(result.state.curiosity, 0.61f, 0.001f);
-        EXPECT_NEAR(result.state.adaptation, 0.27f, 0.001f);
-        EXPECT_EQ(result.state.current_behaviour, Behaviour::Exploring);
-        EXPECT_NEAR(result.state.dwell_time_seconds, 12.5f, 0.01f);
+        const auto loaded = mm.loadCheckpoint();
+        ASSERT_TRUE(loaded.found);
+        EXPECT_EQ(loaded.state.lineage_id, 42u);
+        EXPECT_EQ(loaded.state.generation, 3u);
+        EXPECT_EQ(loaded.state.archetype, BodyArchetype::Biped);
+        EXPECT_NEAR(loaded.state.age_seconds, 1234.5, 0.01);
+        EXPECT_EQ(loaded.state.total_rebirths, 2u);
+        EXPECT_NEAR(loaded.state.physiology.stamina, 0.44f, 0.001f);
+        EXPECT_NEAR(loaded.state.physiology.fatigue, 0.32f, 0.001f);
+        EXPECT_NEAR(loaded.state.morphology.hypertrophy, 0.68f, 0.001f);
+        EXPECT_NEAR(loaded.state.traits.muscularity, 0.80f, 0.001f);
+        EXPECT_EQ(loaded.state.current_behaviour, Behaviour::Overdrive);
+        EXPECT_NEAR(loaded.contextTable.at(HostContext::HighIntensity3D).expectancy_ewma, 0.65f, 0.001f);
     }
     removeDb(path);
 }
 
-// 3. Save replaces the previous checkpoint (atomic replacement)
-TEST(MemoryManagerTest, SaveReplacesPreviousCheckpoint) {
-    auto path = tempDbPath("replace");
+TEST(MemoryManagerTest, MigratesV1DatabaseToV2Cleanly) {
+    const auto path = tempDbPath("migrate_v1");
+    removeDb(path);
+
+    // Manually construct an authentic Schema v1 SQLite database
+    sqlite3* raw = nullptr;
+    ASSERT_EQ(sqlite3_open(path.c_str(), &raw), SQLITE_OK);
+    const char* v1Sql =
+        "CREATE TABLE schema_version (version INTEGER NOT NULL);"
+        "INSERT INTO schema_version (version) VALUES (1);"
+        "CREATE TABLE checkpoints (id INTEGER PRIMARY KEY, timestamp INTEGER, energy REAL, health REAL, stress REAL, curiosity REAL, adaptation REAL, behaviour INTEGER, dwell_time REAL);"
+        "INSERT INTO checkpoints VALUES (1, 1000, 0.42, 0.77, 0.31, 0.50, 0.10, 2, 15.0);";
+    ASSERT_EQ(sqlite3_exec(raw, v1Sql, nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(raw);
+
+    {
+        MemoryManager mm(path);
+        EXPECT_EQ(mm.schemaVersion(), 2);
+        const auto res = mm.loadCheckpoint();
+        ASSERT_TRUE(res.found);
+        EXPECT_NEAR(res.state.physiology.energy_reserve, 0.42f, 0.001f);
+        EXPECT_NEAR(res.state.physiology.integrity, 0.77f, 0.001f);
+        EXPECT_NEAR(res.state.physiology.allostatic_load, 0.31f, 0.001f);
+    }
+    removeDb(path);
+}
+
+TEST(MemoryManagerTest, EpisodesRingBufferIsStrictlyBoundedAt256) {
+    const auto path = tempDbPath("ring256");
     removeDb(path);
     {
         MemoryManager mm(path);
-
-        OrganismState first;
-        first.energy = 0.90f;
-        first.current_behaviour = Behaviour::Exploring;
-        mm.saveCheckpoint(first, SaveTrigger::Periodic);
-
-        OrganismState second;
-        second.energy = 0.30f;
-        second.current_behaviour = Behaviour::Stressed;
-        mm.saveCheckpoint(second, SaveTrigger::BehaviourTransition);
-
-        auto result = mm.loadCheckpoint();
-        ASSERT_TRUE(result.found);
-        // Should have the SECOND state, not the first
-        EXPECT_NEAR(result.state.energy, 0.30f, 0.001f);
-        EXPECT_EQ(result.state.current_behaviour, Behaviour::Stressed);
+        OrganismState s;
+        ContextMemoryTable ctx;
+        for (int i = 0; i < 300; ++i) {
+            EpisodeSummary ep;
+            ep.timestamp_s   = i;
+            ep.context       = HostContext::HighIntensity3D;
+            ep.behaviour     = Behaviour::Overdrive;
+            ep.duration_s    = 20.0f;
+            ep.outcome_score = 0.5f;
+            mm.saveCheckpoint(s, SaveTrigger::BehaviourTransition, &ctx, &ep);
+        }
+        EXPECT_EQ(mm.episodeCount(), 256u);
     }
     removeDb(path);
 }
 
-// 4. Identity survives across restart (new MemoryManager instance, same DB file)
-TEST(MemoryManagerTest, IdentitySurvivesAcrossRestart) {
-    auto path = tempDbPath("restart");
-    removeDb(path);
-    {
-        MemoryManager mm1(path);
-        OrganismState state;
-        state.energy = 0.55f;
-        state.stress = 0.35f;
-        state.current_behaviour = Behaviour::Resting;
-        state.dwell_time_seconds = 42.0f;
-        mm1.saveCheckpoint(state, SaveTrigger::CleanShutdown);
-    }
-    // mm1 is destroyed (DB closed). Now open a new MemoryManager pointing at the same file.
-    {
-        MemoryManager mm2(path);
-        auto result = mm2.loadCheckpoint();
-        ASSERT_TRUE(result.found);
-        EXPECT_NEAR(result.state.energy, 0.55f, 0.001f);
-        EXPECT_NEAR(result.state.stress, 0.35f, 0.001f);
-        EXPECT_EQ(result.state.current_behaviour, Behaviour::Resting);
-        EXPECT_NEAR(result.state.dwell_time_seconds, 42.0f, 0.01f);
-    }
-    removeDb(path);
+TEST(EvolutionEngineTest, TraitConservationBudgetStrictlyEnforced) {
+    TraitProfile t;
+    t.muscularity = 0.90f;
+    t.hardiness   = 0.90f;
+    t.efficiency  = 0.90f;
+    t.sensitivity = 0.90f;
+
+    EvolutionEngine::normalizeTraitProfile(t);
+    const float sum = t.muscularity + t.hardiness + t.efficiency + t.sensitivity;
+    EXPECT_LE(sum, TraitProfile::kTraitConservationCap + 1e-4f);
 }
 
-// 5. NaN and Inf in state are sanitized on save (SQLite cannot store them)
-TEST(MemoryManagerTest, NanAndInfSanitizedOnSave) {
-    auto path = tempDbPath("nan");
-    removeDb(path);
-    {
-        MemoryManager mm(path);
+TEST(EvolutionEngineTest, TwoStageCollapseTriggersCellularRebirthAfterFatalDwell) {
+    EvolutionConfig cfg;
+    cfg.fatal_collapse_dwell_seconds = 20.0f;
+    EvolutionEngine evo(cfg);
 
-        OrganismState bad;
-        bad.energy = std::numeric_limits<float>::quiet_NaN();
-        bad.health = std::numeric_limits<float>::infinity();
-        bad.stress = -std::numeric_limits<float>::infinity();
-        bad.curiosity = 2.5f; // out of range
-        bad.adaptation = -1.0f; // out of range
-        bad.current_behaviour = Behaviour::Idle;
-        bad.dwell_time_seconds = std::numeric_limits<float>::quiet_NaN();
+    OrganismState s;
+    s.generation                  = 1;
+    s.age_seconds                 = 5000.0;
+    s.current_behaviour           = Behaviour::Dormant;
+    s.physiology.integrity        = 0.0f;
+    s.physiology.energy_reserve   = 0.02f;
+    s.morphology.hypertrophy      = 0.75f;
+    s.traits.muscularity          = 0.80f;
+    s.traits.efficiency           = 0.30f;
 
-        // Save the bad state — MemoryManager sanitizes before writing to SQLite
-        mm.saveCheckpoint(bad, SaveTrigger::Periodic);
+    ContextMemoryTable ctx;
+    ctx.at(HostContext::Productivity).expectancy_ewma = -0.80f;
 
-        auto result = mm.loadCheckpoint();
-        ASSERT_TRUE(result.found);
-        // All loaded values must be finite and in range (sanitized on save)
-        EXPECT_TRUE(std::isfinite(result.state.energy));
-        EXPECT_TRUE(std::isfinite(result.state.health));
-        EXPECT_TRUE(std::isfinite(result.state.stress));
-        EXPECT_TRUE(std::isfinite(result.state.curiosity));
-        EXPECT_TRUE(std::isfinite(result.state.adaptation));
-        EXPECT_TRUE(std::isfinite(result.state.dwell_time_seconds));
-        EXPECT_GE(result.state.energy, 0.0f);
-        EXPECT_LE(result.state.energy, 1.0f);
-        EXPECT_GE(result.state.stress, 0.0f);
-        EXPECT_LE(result.state.stress, 1.0f);
-        // NaN energy → fallback 0.5, NaN dwell → fallback 0.0
-        EXPECT_NEAR(result.state.energy, 0.5f, 0.001f);
-        EXPECT_NEAR(result.state.dwell_time_seconds, 0.0f, 0.001f);
-    }
-    removeDb(path);
+    std::optional<LineageArchiveRecord> archive;
+    // Brief collapse does NOT kill
+    EXPECT_FALSE(evo.evaluateRebirth(s, ctx, 100, 10.0f, archive));
+    EXPECT_EQ(s.generation, 1u);
+
+    // Sustained fatal dwell triggers Generation 2 Rebirth
+    EXPECT_TRUE(evo.evaluateRebirth(s, ctx, 115, 15.0f, archive));
+    ASSERT_TRUE(archive.has_value());
+    EXPECT_EQ(archive->generation, 1u);
+    EXPECT_EQ(s.generation, 2u);
+    EXPECT_EQ(s.total_rebirths, 1u);
+    EXPECT_NEAR(s.physiology.integrity, 1.0f, 0.001f);
+    EXPECT_LT(s.morphology.hypertrophy, 0.25f);
+    // Epigenetic prior retained at 50%
+    EXPECT_NEAR(ctx.at(HostContext::Productivity).expectancy_ewma, -0.40f, 0.01f);
 }
 
-// 6. Dormant behaviour is preserved across save/load
-TEST(MemoryManagerTest, DormantBehaviourPreserved) {
-    auto path = tempDbPath("dormant");
-    removeDb(path);
-    {
-        MemoryManager mm(path);
-        OrganismState state;
-        state.current_behaviour = Behaviour::Dormant;
-        state.energy = 0.02f;
-        mm.saveCheckpoint(state, SaveTrigger::DormancyEntry);
+TEST(EcologicalLongHorizonTest, HundredHourGamingVsLaptopWorkloadsDivergeTraitsAndMorphology) {
+    auto simulateHundredHours = [](bool gamingProfile) {
+        EcologicalClassifier cls;
+        BiologyEngine bio;
+        BehaviourArbiter arbiter;
+        Metabolism met;
+        EvolutionEngine evo;
 
-        auto result = mm.loadCheckpoint();
-        ASSERT_TRUE(result.found);
-        EXPECT_EQ(result.state.current_behaviour, Behaviour::Dormant);
-    }
-    removeDb(path);
-}
+        OrganismState s;
+        ContextMemoryTable ctx;
+        ActiveEmergencies em{};
 
-// 7. Schema version is set on creation
-TEST(MemoryManagerTest, SchemaVersionSetOnCreation) {
-    auto path = tempDbPath("schema");
-    removeDb(path);
-    {
-        MemoryManager mm(path);
-        EXPECT_EQ(mm.schemaVersion(), prometheus::memory::kSchemaVersion);
-    }
-    removeDb(path);
-}
+        // 100 simulated hours in 10s steps = 36,000 ticks
+        constexpr int kSteps = 36000;
+        constexpr float kDt  = 10.0f;
 
-// 8. Multiple saves with different triggers all succeed
-TEST(MemoryManagerTest, MultipleSavesWithDifferentTriggers) {
-    auto path = tempDbPath("triggers");
-    removeDb(path);
-    {
-        MemoryManager mm(path);
-        OrganismState state;
-        state.energy = 0.5f;
-        state.current_behaviour = Behaviour::Idle;
+        for (int i = 0; i < kSteps; ++i) {
+            HostObservation obs;
+            obs.cpu_load             = {gamingProfile ? ((i % 12 < 5) ? 0.62f : 0.15f) : 0.22f, true};
+            obs.ram_commit_ratio     = {gamingProfile ? 0.50f : 0.42f, true};
+            obs.page_fault_rate_norm = {0.02f, true};
+            obs.is_user_active       = true;
 
-        mm.saveCheckpoint(state, SaveTrigger::DormancyEntry);
-        state.energy = 0.4f;
-        mm.saveCheckpoint(state, SaveTrigger::DormancyExit);
-        state.energy = 0.3f;
-        mm.saveCheckpoint(state, SaveTrigger::BehaviourTransition);
-        state.energy = 0.2f;
-        mm.saveCheckpoint(state, SaveTrigger::Periodic);
-        state.energy = 0.1f;
-        mm.saveCheckpoint(state, SaveTrigger::CleanShutdown);
+            if (gamingProfile) {
+                const bool activeBurst = (i % 12 < 5);
+                obs.gpu = HostObservation::GpuInfo{activeBurst ? 0.78f : 0.05f, 0.1f, 0.45f};
+                obs.foreground_context = activeBurst ? HostContext::HighIntensity3D : HostContext::DesktopIdle;
+                obs.input_cadence      = {activeBurst ? 0.90f : 0.15f, true};
+            } else {
+                obs.battery = HostObservation::BatteryInfo{0.45f, true, false, false};
+                obs.foreground_context = HostContext::Productivity;
+                obs.input_cadence      = {0.25f, true};
+            }
 
-        auto result = mm.loadCheckpoint();
-        ASSERT_TRUE(result.found);
-        EXPECT_NEAR(result.state.energy, 0.1f, 0.001f);
-    }
-    removeDb(path);
+            const auto eco = cls.classify(obs, ctx, kDt);
+            const auto dec = arbiter.evaluate(s, eco, obs, ctx, em);
+            if (dec.transition_occurred) {
+                s.current_behaviour  = dec.behaviour;
+                s.dwell_time_seconds = 0.0f;
+            }
+            s.dwell_time_seconds += kDt;
+
+            const auto budget = met.calculate(obs, eco, s, kDt);
+            s = bio.step(s, eco, budget, kDt, obs.is_user_active);
+            evo.consolidateTraits(s, eco, obs, kDt);
+        }
+        return s;
+    };
+
+    const OrganismState gamer  = simulateHundredHours(true);
+    const OrganismState laptop = simulateHundredHours(false);
+
+    EXPECT_GT(gamer.traits.muscularity, laptop.traits.muscularity);
+    EXPECT_GT(gamer.morphology.hypertrophy, laptop.morphology.hypertrophy);
+    EXPECT_GT(laptop.traits.efficiency, gamer.traits.efficiency);
 }

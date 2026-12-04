@@ -1,42 +1,50 @@
 #pragma once
 
+#include "ComputeBudget.hpp"
 #include "HostObservation.hpp"
 #include "OrganismState.hpp"
-#include "ComputeBudget.hpp"
+#include <array>
 #include <cstdint>
 
 namespace prometheus::common {
 
-/// Identifies the telemetry source for display and logging (REQ-UI-02).
-enum class TelemetrySource : uint8_t { Real, Synthetic };
+enum class TelemetrySource : uint8_t { Real = 0, Synthetic = 1 };
 
 /**
- * @brief PROVISIONAL TEAM CONTRACT (Shared across Dev A, Dev B, Dev C).
- *
- * Immutable snapshot of the organism and host at a single point in time.
- * Consumed by Developer C (UI/Rendering) and Developer A (Memory/Persistence).
- *
- * Published once per simulation tick by the simulation thread.
- * Never mutated after publication.
- *
- * STATUS: PROVISIONAL — kContractVersion bumped to 2 for telemetry_source addition.
+ * @brief Compact immutable particle payload copied into OrganismSnapshot
+ *        so Qt Scene Graph can batch-draw actual C++ ParticleSystem coordinates.
  */
-struct OrganismSnapshot {
-    HostObservation observation;
-    OrganismState   state;
-    ComputeBudget   budget;
-
-    float environmental_pressure{0.0f};  // smoothed pressure [0, 1]
-    float sim_time_seconds{0.0f};        // total elapsed simulation time
-
-    uint32_t active_particles{0};        // current particle pool active count
-    float    measured_sim_hz{0.0f};      // actual simulation tick rate this period
-
-    TelemetrySource telemetry_source{TelemetrySource::Real}; // REQ-UI-02
-    bool dormant{false};                 // true when organism is in Dormant behaviour
+struct RenderParticle {
+    float   x{0.0f};    // Normalized [-1, 1]
+    float   y{0.0f};    // Normalized [-1, 1]
+    float   life{0.0f}; // [0, 1]
+    float   size{0.0f}; // [0, 1]
+    uint8_t kind{0};    // Visual hint (0=ambient, 1=forage, 2=overdrive, 3=stress)
 };
 
-/// Bump when any breaking change is made to this struct.
-static constexpr int kContractVersion = 2;
+/**
+ * @brief Immutable snapshot of the organism and host at a single point in time.
+ *
+ * Published once per simulation tick; never mutated after publication.
+ */
+struct OrganismSnapshot {
+    uint64_t          sequence{0};
+    HostObservation   observation{};
+    EcologicalSignals ecology{};
+    OrganismState     state{};
+    MorphologyParams  morph_params{};
+    ComputeBudget     budget{};
+
+    float             sim_time_seconds{0.0f};
+    uint32_t          active_particles{0};
+    std::array<RenderParticle, ComputeBudget::HARD_MAX_PARTICLES> particles{};
+    float             measured_sim_hz{0.0f};
+
+    TelemetrySource   telemetry_source{TelemetrySource::Real};
+    bool              dormant{false};
+    bool              stealth{false};
+};
+
+static constexpr int kContractVersion = 3;
 
 } // namespace prometheus::common

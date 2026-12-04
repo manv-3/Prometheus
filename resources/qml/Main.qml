@@ -1,39 +1,14 @@
 import QtQuick
 import QtQuick.Window
+import Prometheus.Visual 1.0
 
 /**
- * PROMETHEUS – Main organism window
+ * PROMETHEUS v2 — Ecological Artificial Life Window
  *
- * The organism body renders the active companion SVG/image (`vm.characterSource`)
- * chosen from CharacterPanel.qml (default: Ember Cat `organism.svg`).
- * All behaviour-driven animations are applied via QML properties layered
- * on top of the image — no SMIL animation required from the SVG itself.
- *
- * Visual mapping:
- *   Character skin  ← vm.characterSource (Cat, Owl, Fox, Bot, Slime, or custom)
- *   Body size       ← energy             (larger = more energetic)
- *   Body opacity    ← health             (dimmer = damaged)
- *   Hue tint        ← behaviour          (colour shift per state)
- *   Stress ring     ← stress             (pulsing halo)
- *   Particle dots   ← activeParticles    (orbiting dots)
- *   Adaptation glow ← adaptation         (golden outer ring)
- *   Dormancy        ← dormant            (shrinks, greyscale, slow breathing)
- *   Bounce anim     ← curiosity          (subtle bounce when curious)
- *
- *   === Mate-Engine animation system (Phase 1–5) ===
- *   animState       ← Behaviour × QualityTier  (body posture / scale / rotation)
- *   animPulse       ← pressure spike           (flinch burst — analog: BPM spike)
- *   isDragging      ← mouse drag               (velocity spring sway — AvatarSwayController)
- *   idle sub-cycle  ← timer-driven QML         (random stretch + head-tilt)
- *   locomotion      ← LocomotionEngine         (desktop patrol, gait, gaze, edge-peek, taskbar-sit)
- *
- * Controls:
- *   [C] or "Chars" pill : toggle Character Selector Panel
- *   [M] or "Move" pill  : toggle autonomous desktop walking
- *   [D] or right-click  : toggle Developer Diagnostics Panel
- *   [Esc]               : close open overlay panel
- *
- * SYNTHETIC badge shown when syntheticMode == true (REQ-UI-02).
+ * Renders the organism procedurally via Qt Scene Graph (OrganismBodyItem +
+ * batched C++ ParticleSystem), enforces RenderMode::Stealth (0% GPU/render
+ * overhead during fullscreen saturation) and CornerBadge, and exposes live
+ * physiology, 4D ecology, morphology, and trait diagnostics.
  */
 Window {
     id: root
@@ -41,34 +16,37 @@ Window {
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
     color: "transparent"
 
-    // Expand window horizontally when the side CharacterPanel is open so the
-    // live organism stays completely unobstructed alongside the selection grid.
-    // Expand vertically only if the diagnostics panel needs extra vertical space.
-    width:  showCharPanel ? 510 : 280
-    height: showDiag ? Math.max(300, diagBox.height + 12) : 300
-    minimumWidth:  180
-    minimumHeight: 200
+    readonly property bool isStealth:     vm.stealth
+    readonly property bool isCornerBadge: vm.cornerBadge
 
-    visible: true
+    width:  isCornerBadge ? 104 : (showArchPanel ? 520 : (showDiag ? 310 : 280))
+    height: isCornerBadge ? 104 : (showDiag ? Math.max(330, diagBox.height + 16) : 300)
+
+    // In RenderMode::Stealth, hide window cleanly so DWM/GPU overhead drops to 0%
+    visible: !isStealth
     title: "PROMETHEUS"
 
-    // ---- ViewModel is exposed as "vm" context property from C++ (main.cpp) ----
-    // Do NOT instantiate OrganismViewModel here — it lives on the C++ side.
+    property bool showDiag:      false
+    property bool showArchPanel: false
+    property bool isDragging:    false
+    property real bodyAnimTime:  0.0
+    property real flinchBoost:   0.0
 
+    onIsDraggingChanged: runLocomotionStep(isDragging ? 0.0 : 0.016)
     onActiveChanged: if (active) keyHandler.forceActiveFocus()
 
-    // ---- Overlay panel toggles ----
-    property bool showDiag:      false
-    property bool showCharPanel: false
+    onIsCornerBadgeChanged: {
+        if (isCornerBadge) {
+            showDiag = false
+            showArchPanel = false
+            root.x = Math.round(Screen.desktopAvailableLeft + Screen.desktopAvailableWidth - 116)
+            root.y = Math.round(Screen.desktopAvailableTop + Screen.desktopAvailableHeight - 116)
+        }
+    }
 
-    // ---- Drag state (Mate-Engine drag/sway interaction) ----
-    property bool isDragging: false
-    onIsDraggingChanged: runLocomotionStep(isDragging ? 0.0 : 0.016)
-
-    // ---- Locomotion step helper (Phase 5) ----
     function runLocomotionStep(dt) {
-        const charBottomLocal = catBody.y + catBody.height
-        const blocked = windowHover.hovered || root.showCharPanel || root.showDiag
+        const charBottomLocal = organismContainer.y + organismContainer.height
+        const blocked = windowHover.hovered || root.showArchPanel || root.showDiag || root.isCornerBadge
         const shouldMove = vm.stepLocomotion(
             dt,
             root.x, root.y,
@@ -85,69 +63,63 @@ Window {
     }
 
     Component.onCompleted: {
-        // Clamp initial window placement safely inside the active screen work area
         const minX = Screen.desktopAvailableLeft
-        const maxX = Math.max(minX, minX + Screen.desktopAvailableWidth - organismStage.width)
+        const maxX = Math.max(minX, minX + Screen.desktopAvailableWidth - 280)
         const minY = Screen.desktopAvailableTop
-        const maxY = Math.max(minY, minY + Screen.desktopAvailableHeight - organismStage.height)
+        const maxY = Math.max(minY, minY + Screen.desktopAvailableHeight - 300)
         if (root.x < minX || root.x > maxX) root.x = Math.round((minX + maxX) * 0.5)
-        if (root.y < minY || root.y > maxY) root.y = Math.round(maxY - 20)
+        if (root.y < minY || root.y > maxY) root.y = Math.round(maxY - 12)
     }
 
-    // High-FPS locomotion & spring-sway animation driver (paused when dormant/stationary)
+    // Procedural animation & Scene Graph clock (halted in Dormant or Stealth)
     FrameAnimation {
-        id: locomotionFrameAnim
-        running: !vm.dormant && (root.isDragging || vm.locomotionNeedsTick)
+        id: bodyFrameAnim
+        running: !vm.dormant && !root.isStealth
         property real _accumDt: 0.0
-        onRunningChanged: {
-            if (!running) _accumDt = 0.0
-        }
         onTriggered: {
             const safeDt = Math.min(frameTime, 0.05)
-            if (root.isDragging) {
-                _accumDt = 0.0
-                root.runLocomotionStep(safeDt)
-                return
-            }
             const budgetHz = Math.max(1, vm.targetRenderHz)
             const minStep = 1.0 / budgetHz
             _accumDt += safeDt
-            if (_accumDt >= minStep) {
-                const stepDt = Math.min(_accumDt, 0.1)
+            if (_accumDt >= minStep || root.isDragging) {
+                const stepDt = Math.min(_accumDt > 0 ? _accumDt : safeDt, 0.1)
                 _accumDt = 0.0
-                root.runLocomotionStep(stepDt)
+                root.bodyAnimTime += stepDt
+                if (root.isDragging || vm.locomotionNeedsTick) {
+                    root.runLocomotionStep(stepDt)
+                }
             }
         }
     }
 
-    // Low-frequency (4 Hz) decision timer when stationary in Idle/Exploring/Observing
+    // Low-rate (4 Hz) decision timer when stationary
     Timer {
         id: locomotionIdleTimer
         interval: 250
         repeat: true
-        running: !vm.dormant && !locomotionFrameAnim.running && !root.isDragging &&
-                 vm.locomotionEnabled &&
-                 (vm.behaviour === "Idle" || vm.behaviour === "Exploring" || vm.behaviour === "Observing")
+        running: !vm.dormant && !root.isStealth && !root.isCornerBadge &&
+                 !root.isDragging && !vm.locomotionNeedsTick && vm.locomotionEnabled
         onTriggered: root.runLocomotionStep(0.25)
+    }
+
+    // Threat-spike flinch envelope
+    SequentialAnimation {
+        id: flinchAnim
+        running: false
+        NumberAnimation { target: root; property: "flinchBoost"; to: 0.11; duration: 75; easing.type: Easing.OutQuad }
+        NumberAnimation { target: root; property: "flinchBoost"; to: 0.0;  duration: 320; easing.type: Easing.InSine }
     }
 
     Connections {
         target: vm
-        function onLocomotionConfigChanged() {
-            if (!vm.dormant) root.runLocomotionStep(0.016)
+        function onSnapshotChanged() {
+            if (!vm.dormant && !root.isStealth && vm.animPulse > 0.35 && !flinchAnim.running) {
+                flinchAnim.start()
+            }
         }
-    }
-
-    function toggleCharPanel() {
-        root.showCharPanel = !root.showCharPanel
-        if (root.showCharPanel) root.showDiag = false
-        keyHandler.forceActiveFocus()
-    }
-
-    function toggleDiagPanel() {
-        root.showDiag = !root.showDiag
-        if (root.showDiag) root.showCharPanel = false
-        keyHandler.forceActiveFocus()
+        function onLocomotionConfigChanged() {
+            if (!vm.dormant && !root.isStealth) root.runLocomotionStep(0.016)
+        }
     }
 
     Item {
@@ -156,40 +128,37 @@ Window {
         focus: true
         Keys.onPressed: (event) => {
             if (event.key === Qt.Key_D) {
-                root.toggleDiagPanel()
+                root.showDiag = !root.showDiag
+                if (root.showDiag) root.showArchPanel = false
                 event.accepted = true
             } else if (event.key === Qt.Key_C) {
-                root.toggleCharPanel()
+                root.showArchPanel = !root.showArchPanel
+                if (root.showArchPanel) root.showDiag = false
                 event.accepted = true
             } else if (event.key === Qt.Key_M) {
                 vm.toggleLocomotion()
                 event.accepted = true
-            } else if (event.key === Qt.Key_Escape && (root.showDiag || root.showCharPanel)) {
+            } else if (event.key === Qt.Key_Q) {
+                Qt.quit()
+                event.accepted = true
+            } else if (event.key === Qt.Key_Escape && (root.showDiag || root.showArchPanel)) {
                 root.showDiag = false
-                root.showCharPanel = false
+                root.showArchPanel = false
                 event.accepted = true
             }
         }
     }
 
-    // Track pointer hover anywhere inside the window without intercepting clicks/drags
-    HoverHandler {
-        id: windowHover
-    }
+    HoverHandler { id: windowHover }
 
     // ================================================================
-    //  ORGANISM STAGE (fixed 280x300 on the left — never jumps on panel open)
+    //  ORGANISM STAGE
     // ================================================================
     Item {
         id: organismStage
-        anchors {
-            left: parent.left
-            top: parent.top
-        }
-        width:  280
-        height: 300
+        width:  root.isCornerBadge ? 104 : 280
+        height: root.isCornerBadge ? 104 : 300
 
-        // ---- Drag to reposition + grab keyboard focus on any click ----
         MouseArea {
             anchors.fill: parent
             property point startPos
@@ -199,8 +168,9 @@ Window {
                 startPos = Qt.point(m.x, m.y)
                 root.requestActivate()
                 keyHandler.forceActiveFocus()
-                if (m.button === Qt.RightButton) {
-                    root.toggleDiagPanel()
+                if (m.button === Qt.RightButton && !root.isCornerBadge) {
+                    root.showDiag = !root.showDiag
+                    if (root.showDiag) root.showArchPanel = false
                     m.accepted = true
                 } else {
                     root.isDragging = true
@@ -216,550 +186,289 @@ Window {
             onCanceled: root.isDragging = false
         }
 
-        // ============================================================
-        //  LAYER 1 — Adaptation glow (outermost golden ring)
-        // ============================================================
-        Rectangle {
-            anchors.centerIn: catBody
-            width:  catBody.width  + 20 + vm.adaptation * 30
-            height: catBody.height + 20 + vm.adaptation * 30
-            radius: width / 2
-            color: "transparent"
-            border.color: Qt.rgba(1.0, 0.85, 0.15, vm.adaptation * 0.5)
-            border.width: 3 + vm.adaptation * 6
-            visible: vm.adaptation > 0.05
-            Behavior on width { NumberAnimation { duration: 800; easing.type: Easing.OutSine } }
-        }
+        // Dynamic ground contact shadow
+        readonly property real walkBounce: (vm.isWalking || vm.walkIntensity > 0.01)
+            ? -Math.abs(Math.sin(vm.walkPhase)) * 7.0 * vm.walkIntensity
+            : 0.0
 
-        // ============================================================
-        //  LAYER 2 — Stress pulse ring
-        // ============================================================
-        Rectangle {
-            id: pulseRing
-            anchors.centerIn: catBody
-            width:  catBody.width  + 14
-            height: catBody.height + 14
-            radius: width / 2
-            color: "transparent"
-            border.color: Qt.rgba(1.0, 0.2, 0.05, vm.stress * 0.75)
-
-            property real flareExtra: 0.0
-            border.width: 2 + vm.stress * 5 + flareExtra
-            visible: vm.stress > 0.10
-
-            SequentialAnimation on opacity {
-                running: pulseRing.visible
-                loops: Animation.Infinite
-                NumberAnimation {
-                    to: 0.1
-                    duration: vm.dormant ? 4000 : (400 + (1.0 - vm.stress) * 700)
-                    easing.type: Easing.InOutSine
-                }
-                NumberAnimation {
-                    to: 1.0
-                    duration: vm.dormant ? 4000 : (400 + (1.0 - vm.stress) * 700)
-                    easing.type: Easing.InOutSine
-                }
-            }
-
-            property real _flarePeak: 0.0
-            SequentialAnimation {
-                id: stressFlare
-                running: false
-                NumberAnimation {
-                    target: pulseRing
-                    property: "flareExtra"
-                    to: pulseRing._flarePeak
-                    duration: 80
-                    easing.type: Easing.OutQuad
-                }
-                NumberAnimation {
-                    target: pulseRing
-                    property: "flareExtra"
-                    to: 0.0
-                    duration: 400
-                    easing.type: Easing.InSine
-                }
-                onRunningChanged: if (!running) pulseRing._flarePeak = 0.0
-            }
-
-            Connections {
-                target: vm
-                function onSnapshotChanged() {
-                    if (vm.dormant || vm.stress <= 0.1) {
-                        stressFlare.stop()
-                        pulseRing.flareExtra = 0.0
-                        pulseRing._flarePeak = 0.0
-                        return
-                    }
-                    if (vm.animPulse > 0.3) {
-                        const nextPeak = vm.animPulse * 8.0
-                        if (!stressFlare.running || nextPeak > pulseRing._flarePeak) {
-                            pulseRing._flarePeak = nextPeak
-                            stressFlare.restart()
-                        }
-                    }
-                }
-            }
-        }
-
-        // ============================================================
-        //  LAYER 3 — Orbiting particle dots
-        // ============================================================
-        Item {
-            id: particleField
-            anchors.centerIn: catBody
-            width:  catBody.width  + 70
-            height: catBody.height + 70
-
-            property int visibleDots: Math.min(12, Math.max(0,
-                Math.round(vm.activeParticles / 25.0)))
-
-            Repeater {
-                model: 12
-                delegate: Rectangle {
-                    property int   idx:    index
-                    property real  orbit:  (particleField.width / 2) - 4 + Math.sin(idx * 1.4) * 10
-                    property real  ang:    (idx / 12.0) * 360.0 + particleField.rotation
-
-                    width:  visible ? (3 + idx % 3) : 0
-                    height: width
-                    radius: width / 2
-                    x: particleField.width  / 2 + orbit * Math.cos(ang * Math.PI / 180) - width / 2
-                    y: particleField.height / 2 + orbit * Math.sin(ang * Math.PI / 180) - height / 2
-
-                    color: {
-                        if (vm.dormant) return Qt.rgba(0.5, 0.5, 0.55, 0.4)
-                        switch (vm.behaviour) {
-                            case "Exploring":  return Qt.rgba(0.3, 0.7, 1.0, 0.85)
-                            case "Observing":  return Qt.rgba(0.7, 0.3, 1.0, 0.85)
-                            case "Stressed":   return Qt.rgba(1.0, 0.4, 0.1, 0.85)
-                            case "Resting":    return Qt.rgba(1.0, 0.95, 0.3, 0.85)
-                            default:           return Qt.rgba(0.4, 1.0, 0.6, 0.85)
-                        }
-                    }
-                    visible: index < particleField.visibleDots && !vm.dormant
-                    Behavior on color { ColorAnimation { duration: 400 } }
-                }
-            }
-
-            transform: Translate { x: -vm.facingDir * vm.walkIntensity * 10.0 }
-
-            FrameAnimation {
-                running: !vm.dormant && particleField.visibleDots > 0
-                onTriggered: {
-                    const durSec = Math.max(4.0, 18.0 - vm.curiosity * 12.0 - vm.qualityTier * 1.0)
-                    const dir = root.isDragging ? -1.0 : 1.0
-                    const walkBoost = 1.0 + vm.walkIntensity * 0.65
-                    const step = dir * walkBoost * (360.0 / durSec) * Math.min(frameTime, 0.1)
-                    particleField.rotation = (particleField.rotation + step + 360.0) % 360.0
-                }
-            }
-        }
-
-        // Ground contact shadow (shrinks when jumping/dragged, widens when sitting)
         Rectangle {
             id: groundShadow
+            visible: !root.isCornerBadge
             anchors {
-                horizontalCenter: catBody.horizontalCenter
-                top: catBody.bottom
-                topMargin: -4
+                horizontalCenter: organismContainer.horizontalCenter
+                top: organismContainer.bottom
+                topMargin: -14
             }
-            readonly property real liftFactor: Math.max(0.0, Math.min(1.0, (-anim.bodyYOffset) / 14.0))
-            width:  Math.max(24, catBody.width * (vm.isSitting ? 0.86 : (0.70 - liftFactor * 0.22)))
-            height: vm.isSitting ? 9 : 7
+            readonly property real liftFactor: Math.max(0.0, Math.min(1.0, (-organismStage.walkBounce) / 9.0))
+            width:  Math.max(40, organismContainer.width * (0.55 + vm.hypertrophy * 0.25 - liftFactor * 0.15))
+            height: vm.isSitting ? 10 : 7
             radius: height / 2
-            color:  Qt.rgba(0.0, 0.0, 0.0, vm.dormant ? 0.16 : (0.34 - liftFactor * 0.16))
-            transform: Translate { x: anim.bodyXOffset * 0.65 }
-            Behavior on width { NumberAnimation { duration: 160 } }
+            color:  Qt.rgba(0, 0, 0, vm.dormant ? 0.16 : (0.36 - liftFactor * 0.14))
         }
 
-        // ============================================================
-        //  LAYER 4 — Organism character body + AnimationLayer
-        // ============================================================
+        // Procedural Scene Graph Body + Batched Particles
         Item {
-            id: catBody
-            anchors {
-                horizontalCenter: parent.horizontalCenter
-                top: parent.top
-                topMargin: 10
-            }
+            id: organismContainer
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.top: parent.top
+            anchors.topMargin: root.isCornerBadge ? 4 : 8
 
-            property real targetSize: vm.dormant
-                ? 90
-                : Math.round(90 + vm.energy * 80)
+            readonly property real baseSize: root.isCornerBadge
+                ? 92
+                : Math.round(165 + vm.hypertrophy * 55 + vm.energyReserve * 22)
 
-            width:  targetSize
-            height: targetSize
+            width:  baseSize
+            height: baseSize
+            Behavior on width  { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
+            Behavior on height { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
 
-            Behavior on width  { NumberAnimation { duration: 500; easing.type: Easing.OutCubic } }
-            Behavior on height { NumberAnimation { duration: 500; easing.type: Easing.OutCubic } }
+            readonly property real squashY: vm.walkIntensity > 0.01
+                ? (1.0 + Math.cos(vm.walkPhase * 2.0) * 0.045 * vm.walkIntensity)
+                : 1.0
+            readonly property real squashX: 1.0 / Math.max(0.85, squashY)
 
-            opacity: vm.dormant
-                ? 0.5
-                : (0.55 + vm.health * 0.45)
-            Behavior on opacity { NumberAnimation { duration: 600 } }
+            scale: (root.isDragging ? 1.06 : 1.0) + root.flinchBoost
+            rotation: root.isDragging
+                ? vm.swayRotation
+                : (vm.edgePeekSide !== 0 ? -vm.edgePeekSide * 12.0 : vm.gazeLean + vm.swayRotation)
 
-            AnimationLayer {
-                id: anim
-                dragging: root.isDragging
-            }
-
-            scale:     anim.bodyScale
-            rotation:  anim.bodyRotation
             transform: [
                 Scale {
-                    origin.x: catBody.width / 2
-                    origin.y: catBody.height
-                    xScale: anim.squashScaleX
-                    yScale: anim.squashScaleY
+                    origin.x: organismContainer.width / 2
+                    origin.y: organismContainer.height
+                    xScale: organismContainer.squashX
+                    yScale: organismContainer.squashY
                 },
                 Translate {
-                    x: anim.bodyXOffset
-                    y: anim.bodyYOffset
+                    x: vm.swayOffsetX + vm.gazeShiftX
+                    y: vm.swayOffsetY + organismStage.walkBounce
                 }
             ]
 
-            // Greyscale filter when dormant
-            layer.enabled:  vm.dormant
-            layer.effect: ShaderEffect {
-                property variant src: catBody
-                fragmentShader: "
-                    varying highp vec2 qt_TexCoord0;
-                    uniform sampler2D source;
-                    void main() {
-                        vec4 c = texture2D(source, qt_TexCoord0);
-                        float g = dot(c.rgb, vec3(0.299, 0.587, 0.114));
-                        gl_FragColor = vec4(g, g, g, c.a) * 0.75;
-                    }
-                "
-            }
-
-            // Active character asset (driven by vm.characterSource)
-            Image {
-                id: catImage
+            OrganismBodyItem {
+                id: procBody
                 anchors.fill: parent
-                source: vm.characterSource
-                fillMode: Image.PreserveAspectFit
-                smooth: true
-                antialiasing: true
-                transform: Scale {
-                    origin.x: catImage.width / 2
-                    origin.y: catImage.height / 2
-                    xScale: anim.facingScaleX
-                }
-            }
-
-            // Behaviour colour tint overlay
-            Rectangle {
-                anchors.fill: catImage
-                radius: width / 2
-                opacity: vm.dormant ? 0.0 : 0.16
-                color: {
-                    switch (vm.behaviour) {
-                        case "Exploring":  return "#2299ff"
-                        case "Observing":  return "#aa44ff"
-                        case "Stressed":   return "#ff5500"
-                        case "Resting":    return "#ffdd00"
-                        default:           return "#44cc77"   // Idle
-                    }
-                }
-                Behavior on color   { ColorAnimation { duration: 500 } }
-                Behavior on opacity { NumberAnimation { duration: 400 } }
+                viewModel: vm
+                animTimeSec: root.bodyAnimTime
+                walkPhase: vm.walkPhase
+                walkIntensity: vm.walkIntensity
+                facingDir: vm.facingDir
+                gazeX: Math.max(-1.0, Math.min(1.0, vm.gazeShiftX / 6.0))
             }
         }
 
-        // ============================================================
-        //  LAYER 5 — Health bar (below character)
-        // ============================================================
-        Rectangle {
-            anchors {
-                horizontalCenter: catBody.horizontalCenter
-                top: catBody.bottom
-                topMargin: 4
-            }
-            width:  catBody.width * 0.85
-            height: 4
-            radius: 2
-            color: Qt.rgba(1, 1, 1, 0.15)
-
-            Rectangle {
-                width:  parent.width * vm.health
-                height: parent.height
-                radius: parent.radius
-                color: {
-                    if (vm.health > 0.6) return Qt.rgba(0.3, 0.9, 0.4, 0.9)
-                    if (vm.health > 0.3) return Qt.rgba(0.9, 0.75, 0.1, 0.9)
-                    return Qt.rgba(0.9, 0.2, 0.1, 0.9)
-                }
-                Behavior on width { NumberAnimation { duration: 400 } }
-                Behavior on color { ColorAnimation  { duration: 400 } }
-            }
-        }
-
-        // ============================================================
-        //  LAYER 6 — Status strip (bottom-left)
-        // ============================================================
+        // Compact vital ribbon (Integrity + Stamina) under body
         Column {
-            anchors { left: parent.left; bottom: parent.bottom; margins: 7 }
+            visible: !root.isCornerBadge && !vm.dormant
+            anchors {
+                horizontalCenter: organismContainer.horizontalCenter
+                top: organismContainer.bottom
+                topMargin: 2
+            }
             spacing: 2
+            width: 118
 
-            Text { text: "⚡ " + Math.round(vm.energy    * 100) + "%"; font.pixelSize: 9; color: Qt.rgba(1,1,1,0.75) }
-            Text { text: "🔥 " + Math.round(vm.stress    * 100) + "%"; font.pixelSize: 9; color: Qt.rgba(1,1,1,0.75) }
-            Text { text: "T" + vm.qualityTier + "  " + vm.activeParticles + "p"; font.pixelSize: 9; color: Qt.rgba(1,1,1,0.70) }
+            // Integrity bar
+            Rectangle {
+                width: parent.width; height: 4; radius: 2
+                color: Qt.rgba(1, 1, 1, 0.14)
+                Rectangle {
+                    width: parent.width * vm.integrity; height: parent.height; radius: 2
+                    color: vm.integrity > 0.6 ? "#34d399" : (vm.integrity > 0.3 ? "#fbbf24" : "#f87171")
+                    Behavior on width { NumberAnimation { duration: 250 } }
+                }
+            }
+            // Stamina bar
+            Rectangle {
+                width: parent.width; height: 3; radius: 1.5
+                color: Qt.rgba(1, 1, 1, 0.10)
+                Rectangle {
+                    width: parent.width * vm.stamina; height: parent.height; radius: 1.5
+                    color: vm.behaviour === "Overdrive" ? "#fb7185" : "#38bdf8"
+                    Behavior on width { NumberAnimation { duration: 150 } }
+                }
+            }
         }
 
-        // ============================================================
-        //  LAYER 7 — SYNTHETIC badge (REQ-UI-02) & hover character pill
-        // ============================================================
+        // State & Rage / Gen pill
         Rectangle {
-            anchors { top: parent.top; right: parent.right; margins: 5 }
-            width:  synLabel.implicitWidth + 8
-            height: synLabel.implicitHeight + 4
-            color: Qt.rgba(0.9, 0.7, 0.0, 0.88)
-            radius: 3
-            visible: vm.syntheticMode
+            id: stateBadge
+            visible: !root.isCornerBadge
+            anchors {
+                horizontalCenter: organismContainer.horizontalCenter
+                top: organismContainer.bottom
+                topMargin: 14
+            }
+            width: badgeText.implicitWidth + 16
+            height: 20
+            radius: 10
+            color: vm.behaviour === "Overdrive" ? Qt.rgba(0.55, 0.08, 0.18, 0.90) : Qt.rgba(0.05, 0.06, 0.10, 0.80)
+            border.color: vm.behaviour === "Overdrive" ? "#fb7185" : Qt.rgba(1, 1, 1, 0.15)
+            border.width: 1
 
             Text {
-                id: synLabel
+                id: badgeText
                 anchors.centerIn: parent
-                text: "SYNTHETIC"
-                font.pixelSize: 8; font.bold: true
-                color: "black"
+                color: "#f1f5f9"
+                font.pixelSize: 10
+                font.bold: true
+                text: (vm.behaviour === "Overdrive" ? "⚡ RAGE MODE" : vm.behaviour.toUpperCase()) +
+                      " · T" + vm.qualityTier + " · G" + vm.generation +
+                      (vm.syntheticMode ? " [SYN]" : "")
             }
         }
 
-        // Subtle hover pill to open/close the Character Selector Panel
-        Rectangle {
-            id: charBtnPill
-            anchors { top: parent.top; left: parent.left; margins: 6 }
-            width:  charPillRow.implicitWidth + 12
-            height: 20
-            radius: 10
-            visible: !root.showDiag && (windowHover.hovered || root.showCharPanel)
-            color: root.showCharPanel
-                ? Qt.rgba(0.25, 0.55, 0.95, 0.85)
-                : (charPillMouse.containsMouse
-                    ? Qt.rgba(0.12, 0.16, 0.25, 0.92)
-                    : Qt.rgba(0.06, 0.08, 0.14, 0.75))
-            border.width: 1
-            border.color: root.showCharPanel
-                ? "#93c5fd"
-                : Qt.rgba(1, 1, 1, 0.22)
-
-            Row {
-                id: charPillRow
-                anchors.centerIn: parent
-                spacing: 4
-
-                Rectangle {
-                    width: 6
-                    height: 6
-                    radius: 3
-                    color: vm.characterAccent
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-                Text {
-                    text: "Chars [C]"
-                    font.pixelSize: 9
-                    font.bold: true
-                    color: "#e6eefc"
-                    anchors.verticalCenter: parent.verticalCenter
-                }
+        // Hover quick-control pills
+        Row {
+            id: actionPills
+            visible: !root.isCornerBadge && (windowHover.hovered || root.showArchPanel || root.showDiag)
+            anchors {
+                horizontalCenter: organismContainer.horizontalCenter
+                top: stateBadge.bottom
+                topMargin: 5
             }
+            spacing: 5
 
-            MouseArea {
-                id: charPillMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.toggleCharPanel()
-            }
-        }
-
-        // Subtle hover pill to toggle autonomous moving/walking
-        Rectangle {
-            id: moveBtnPill
-            anchors { top: charBtnPill.top; left: charBtnPill.right; leftMargin: 6 }
-            width:  movePillRow.implicitWidth + 12
-            height: 20
-            radius: 10
-            visible: !root.showDiag && (windowHover.hovered || root.showCharPanel)
-            color: vm.locomotionEnabled
-                ? (movePillMouse.containsMouse
-                    ? Qt.rgba(0.18, 0.65, 0.42, 0.90)
-                    : Qt.rgba(0.12, 0.48, 0.32, 0.80))
-                : (movePillMouse.containsMouse
-                    ? Qt.rgba(0.16, 0.18, 0.24, 0.90)
-                    : Qt.rgba(0.06, 0.08, 0.14, 0.75))
-            border.width: 1
-            border.color: vm.locomotionEnabled ? "#6ee7b7" : Qt.rgba(1, 1, 1, 0.22)
-
-            Row {
-                id: movePillRow
-                anchors.centerIn: parent
-                spacing: 4
-
-                Rectangle {
-                    width: 6
-                    height: 6
-                    radius: 3
-                    color: vm.locomotionEnabled ? "#34d399" : "#64748b"
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-                Text {
-                    text: vm.locomotionEnabled ? "Move [M]" : "Still [M]"
-                    font.pixelSize: 9
-                    font.bold: true
-                    color: "#e6eefc"
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-            }
-
-            MouseArea {
-                id: movePillMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                    vm.toggleLocomotion()
-                    keyHandler.forceActiveFocus()
-                }
-            }
-        }
-
-        // ============================================================
-        //  LAYER 8 — Developer diagnostics panel (press D or right-click)
-        // ============================================================
-        Rectangle {
-            id: diagBox
-            visible: root.showDiag
-            anchors { top: parent.top; left: parent.left }
-            width:  diagContent.implicitWidth  + 16
-            height: diagContent.implicitHeight + 16
-            color:  Qt.rgba(0.0, 0.0, 0.0, 0.84)
-            radius: 6
-
-            Column {
-                id: diagContent
-                anchors { top: parent.top; left: parent.left; margins: 8 }
-                spacing: 2
-
-                Text { text: "── ORGANISM ──"; font.pixelSize: 9; font.bold: true; color: "#aaffaa" }
-                Text { text: "Character " + vm.characterName;                     font.pixelSize: 9; color: vm.characterAccent }
-                Text { text: "Energy    " + (vm.energy    * 100).toFixed(1) + "%"; font.pixelSize: 9; color: "white" }
-                Text { text: "Health    " + (vm.health    * 100).toFixed(1) + "%"; font.pixelSize: 9; color: "white" }
-                Text { text: "Stress    " + (vm.stress    * 100).toFixed(1) + "%"; font.pixelSize: 9; color: "white" }
-                Text { text: "Curiosity " + (vm.curiosity * 100).toFixed(1) + "%"; font.pixelSize: 9; color: "white" }
-                Text { text: "Adapt     " + (vm.adaptation* 100).toFixed(1) + "%"; font.pixelSize: 9; color: "white" }
-                Text { text: "Behaviour " + vm.behaviour;                          font.pixelSize: 9; color: "#ffdd88" }
-                Text { text: "Tier      " + vm.qualityTier;                        font.pixelSize: 9; color: "white" }
-
-                Text { text: "── ANIMATION ──"; font.pixelSize: 9; font.bold: true; color: "#aaddff"; topPadding: 4 }
-                Text {
-                    text: "AnimState " + vm.animState
-                    font.pixelSize: 9
-                    color: "#88ddff"
-                }
-                Text {
-                    text: "Pulse     " + (vm.animPulse * 100).toFixed(0) + "%"
-                    font.pixelSize: 9
-                    color: vm.animPulse > 0.3 ? "#ff8844" : "white"
-                }
-                Text {
-                    text: "Dragging  " + (root.isDragging ? "YES" : "no")
-                    font.pixelSize: 9
-                    color: root.isDragging ? "#ffdd44" : "white"
-                }
-                Text {
-                    text: "XFade     " + anim.xfadeDuration + "ms"
-                    font.pixelSize: 9
-                    color: "white"
-                }
-                Text {
-                    text: "Move      " + vm.locomotionMode +
-                          (vm.isSitting ? " (Sit)" : (vm.edgePeekSide !== 0 ? " (Peek)" : "")) +
-                          " [" + (vm.facingDir < 0 ? "L" : "R") + "]"
-                    font.pixelSize: 9
-                    color: vm.isWalking ? "#6ee7b7" : "#cbd5e1"
-                }
-                Text {
-                    text: "WalkCtrl  " + (vm.locomotionEnabled ? "ON" : "OFF") +
-                          " · (" + Math.round(root.x) + "," + Math.round(root.y) + ")"
-                    font.pixelSize: 9
-                    color: vm.locomotionEnabled ? "#a7f3d0" : "#94a3b8"
-                }
-
-                Text { text: "── HOST ──"; font.pixelSize: 9; font.bold: true; color: "#aaaaff"; topPadding: 4 }
-                Text { text: "CPU  " + (vm.hostCpuValid ? vm.hostCpuPct.toFixed(1) + "%" : "N/A"); font.pixelSize: 9; color: vm.hostCpuValid ? "white" : "#ff8888" }
-                Text { text: "RAM  " + (vm.hostRamValid ? vm.hostRamPct.toFixed(1) + "%" : "N/A"); font.pixelSize: 9; color: vm.hostRamValid ? "white" : "#ff8888" }
-                Text { text: "Pressure " + (vm.pressure * 100).toFixed(1) + "%";  font.pixelSize: 9; color: "white" }
-
-                Text { text: "── RUNTIME ──"; font.pixelSize: 9; font.bold: true; color: "#ffaaaa"; topPadding: 4 }
-                Text { text: "Particles " + vm.activeParticles;                    font.pixelSize: 9; color: "white" }
-                Text { text: "Sim Hz    " + vm.measuredSimHz.toFixed(1);           font.pixelSize: 9; color: "white" }
-                Text { text: "Age       " + vm.simTimeSeconds.toFixed(0) + "s";    font.pixelSize: 9; color: "white" }
-                Text {
-                    text: vm.syntheticMode ? "● SYNTHETIC" : "● LIVE"
-                    font.pixelSize: 9; font.bold: true
-                    color: vm.syntheticMode ? "#ffcc00" : "#44ff88"
-                    topPadding: 2
-                }
-
-                // Quick action link to switch characters directly from diag panel
-                Rectangle {
-                    width: switchDiagText.implicitWidth + 10
-                    height: 16
-                    radius: 4
-                    color: switchDiagMouse.containsMouse
-                        ? Qt.rgba(1, 1, 1, 0.20)
-                        : Qt.rgba(1, 1, 1, 0.10)
+            Repeater {
+                model: [
+                    { label: "Form [C]", active: root.showArchPanel, action: "form" },
+                    { label: vm.locomotionEnabled ? "Move [M]" : "Still [M]", active: vm.locomotionEnabled, action: "move" },
+                    { label: "Diag [D]", active: root.showDiag, action: "diag" },
+                    { label: "Quit", active: false, action: "quit" }
+                ]
+                delegate: Rectangle {
+                    required property var modelData
+                    height: 19
+                    width: pillTxt.implicitWidth + 12
+                    radius: 9
+                    color: modelData.active ? Qt.rgba(0.22, 0.68, 0.95, 0.35) : Qt.rgba(0.06, 0.07, 0.11, 0.88)
+                    border.color: modelData.active ? "#38bdf8" : Qt.rgba(1, 1, 1, 0.18)
+                    border.width: 1
                     Text {
-                        id: switchDiagText
+                        id: pillTxt
                         anchors.centerIn: parent
-                        text: "Switch Character [C]"
+                        text: modelData.label
+                        color: "#e2e8f0"
                         font.pixelSize: 9
-                        color: "#93c5fd"
                     }
                     MouseArea {
-                        id: switchDiagMouse
                         anchors.fill: parent
-                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: root.toggleCharPanel()
+                        onClicked: {
+                            if (modelData.action === "form") {
+                                root.showArchPanel = !root.showArchPanel
+                                if (root.showArchPanel) root.showDiag = false
+                            } else if (modelData.action === "move") {
+                                vm.toggleLocomotion()
+                            } else if (modelData.action === "diag") {
+                                root.showDiag = !root.showDiag
+                                if (root.showDiag) root.showArchPanel = false
+                            } else if (modelData.action === "quit") {
+                                Qt.quit()
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Shortcut hint
-        Text {
-            anchors { right: parent.right; bottom: parent.bottom; margins: 5 }
-            text: "[C] chars · [M] move · [D] diag"
-            font.pixelSize: 8
-            color: Qt.rgba(1, 1, 1, 0.35)
-            visible: !root.showDiag && !root.showCharPanel
-            SequentialAnimation on opacity {
-                running: true
-                PauseAnimation { duration: 4500 }
-                NumberAnimation { to: 0; duration: 1500 }
+        // Developer Diagnostics Overlay ([D] / Right-Click)
+        Rectangle {
+            id: diagBox
+            visible: root.showDiag && !root.isCornerBadge
+            anchors.fill: parent
+            anchors.margins: 6
+            radius: 12
+            color: Qt.rgba(0.04, 0.05, 0.08, 0.94)
+            border.color: Qt.rgba(0.4, 0.8, 1.0, 0.30)
+            border.width: 1
+
+            Column {
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                spacing: 4
+
+                Row {
+                    width: parent.width
+                    Text {
+                        text: "PROMETHEUS v2 DIAGNOSTICS"
+                        color: "#38bdf8"
+                        font.pixelSize: 10
+                        font.bold: true
+                        width: parent.width - 20
+                    }
+                    Text {
+                        text: "✕"
+                        color: "#94a3b8"
+                        font.pixelSize: 11
+                        MouseArea {
+                            anchors.fill: parent; anchors.margins: -4
+                            onClicked: root.showDiag = false
+                        }
+                    }
+                }
+
+                Text {
+                    text: vm.archetypeName + " · Gen " + vm.generation + " (" + vm.renderMode + ")"
+                    color: "#cbd5e1"; font.pixelSize: 9; font.family: "Consolas"
+                }
+
+                Rectangle { width: parent.width; height: 1; color: Qt.rgba(1,1,1,0.10) }
+
+                Text { text: "PHYSIOLOGY & MORPHOLOGY"; color: "#facc15"; font.pixelSize: 9; font.bold: true }
+                Grid {
+                    columns: 2; columnSpacing: 8; rowSpacing: 2; width: parent.width
+                    Text { text: "Energy  " + Math.round(vm.energyReserve*100) + "%"; color: "#86efac"; font.pixelSize: 9; font.family: "Consolas" }
+                    Text { text: "Stamina " + Math.round(vm.stamina*100) + "%";       color: "#7dd3fc"; font.pixelSize: 9; font.family: "Consolas" }
+                    Text { text: "Fatigue " + Math.round(vm.fatigue*100) + "%";       color: "#fdba74"; font.pixelSize: 9; font.family: "Consolas" }
+                    Text { text: "Arousal " + Math.round(vm.arousal*100) + "%";       color: "#fda4af"; font.pixelSize: 9; font.family: "Consolas" }
+                    Text { text: "Load    " + Math.round(vm.allostaticLoad*100) + "%"; color: "#fca5a5"; font.pixelSize: 9; font.family: "Consolas" }
+                    Text { text: "Integr  " + Math.round(vm.integrity*100) + "%";     color: "#34d399"; font.pixelSize: 9; font.family: "Consolas" }
+                    Text { text: "Muscle  " + Math.round(vm.hypertrophy*100) + "%";   color: "#f472b6"; font.pixelSize: 9; font.family: "Consolas" }
+                    Text { text: "Resil   " + Math.round(vm.resilience*100) + "%";    color: "#93c5fd"; font.pixelSize: 9; font.family: "Consolas" }
+                }
+
+                Rectangle { width: parent.width; height: 1; color: Qt.rgba(1,1,1,0.10) }
+
+                Text { text: "4D ECOLOGY (" + vm.activeContext + ")"; color: "#c084fc"; font.pixelSize: 9; font.bold: true }
+                Grid {
+                    columns: 2; columnSpacing: 8; rowSpacing: 2; width: parent.width
+                    Text { text: "Threat  " + Math.round(vm.threatPressure*100) + "%";       color: "#fca5a5"; font.pixelSize: 9; font.family: "Consolas" }
+                    Text { text: "Kinetic " + Math.round(vm.kineticIntensity*100) + "%";     color: "#fb7185"; font.pixelSize: 9; font.family: "Consolas" }
+                    Text { text: "Nutrnt  " + Math.round(vm.nutrientAvailability*100) + "%"; color: "#6ee7b7"; font.pixelSize: 9; font.family: "Consolas" }
+                    Text { text: "Novelty " + Math.round(vm.novelty*100) + "%";              color: "#d8b4fe"; font.pixelSize: 9; font.family: "Consolas" }
+                }
+
+                Rectangle { width: parent.width; height: 1; color: Qt.rgba(1,1,1,0.10) }
+
+                Text { text: "HOST & SELF TELEMETRY"; color: "#38bdf8"; font.pixelSize: 9; font.bold: true }
+                Text {
+                    text: "CPU " + (vm.hostCpuValid ? Math.round(vm.hostCpuPct) + "%" : "N/A") +
+                          "  RAM " + (vm.hostRamValid ? Math.round(vm.hostRamPct) + "%" : "N/A") +
+                          "  GPU " + (vm.hostGpuValid ? Math.round(vm.hostGpuPct) + "%" : "N/A")
+                    color: "#e2e8f0"; font.pixelSize: 9; font.family: "Consolas"
+                }
+                Text {
+                    text: "Self: " + vm.selfCpuPct.toFixed(2) + "% CPU · " + vm.selfMemoryMb.toFixed(1) + " MB"
+                    color: "#94a3b8"; font.pixelSize: 9; font.family: "Consolas"
+                }
+                Text {
+                    text: "Sim " + vm.measuredSimHz.toFixed(1) + " Hz · Particles " + vm.activeParticles +
+                          " · " + vm.locomotionMode
+                    color: "#94a3b8"; font.pixelSize: 9; font.family: "Consolas"
+                }
             }
         }
     }
 
-    // ================================================================
-    //  CHARACTER SELECTOR SIDE PANEL (opened via [C] or "Chars" pill)
-    // ================================================================
-    CharacterPanel {
-        id: characterPanel
-        visible: root.showCharPanel
-        x: 278
-        y: 10
-        width: 224
-        height: 280
-        onCloseRequested: {
-            root.showCharPanel = false
-            keyHandler.forceActiveFocus()
+    // Side Archetype & Traits panel
+    ArchetypePanel {
+        visible: root.showArchPanel && !root.isCornerBadge
+        anchors {
+            left: organismStage.right
+            leftMargin: 4
+            top: parent.top
+            topMargin: 8
         }
+        onCloseRequested: root.showArchPanel = false
     }
 }

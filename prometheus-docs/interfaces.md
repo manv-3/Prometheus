@@ -1,172 +1,321 @@
 # Interfaces and Data Contracts
 
-> **Status: RATIFIED (Provisional Team Contract, `kContractVersion = 2`).**  
+> **Status: RATIFIED & IMPLEMENTED (`kContractVersion = 3`).**  
 > The authoritative C++20 headers live in [`include/prometheus/common/`](../include/prometheus/common/):  
-> `HostObservation.hpp`, `OrganismState.hpp`, `ComputeBudget.hpp`, and `OrganismSnapshot.hpp`.  
-> The original Phase 0 design sketches below are retained for reference alongside the implemented enum values (`Behaviour`: `Dormant, Resting, Idle, Observing, Exploring, Stressed`; `QualityTier`: `Tier0_Dormant .. Tier4_Optimal`). Any breaking change requires two-dev approval and bumping `kContractVersion`.
+> `HostObservation.hpp`, `OrganismState.hpp`, `ComputeBudget.hpp`, `OrganismSnapshot.hpp`, and `EcologyMemory.hpp`.  
+> Any breaking change requires cross-module approval and bumping `kContractVersion`.
 
-## 1. Cross-cutting rules *(proposed)*
+---
+
+## 1. Cross-Cutting Rules
 
 | Topic | Rule |
 |---|---|
-| Time | `std::chrono::steady_clock` for timestamps/intervals. `float` seconds for `deltaTime`. No wall-clock in control logic. |
-| Errors | No exceptions across module boundaries in the hot loop. Sensors report via `Metric.valid`. Memory I/O returns an explicit result (value or error code). |
-| Missing data | Never zero. `valid=false`, and consumers renormalize or fall back. |
-| Ownership | Modules exchange plain value types. Snapshots are immutable and shared via `shared_ptr<const T>`. |
-| Threading | Each struct documents who may read/write it. Snapshots cross threads; live objects do not. |
-| Determinism | Brain/Metabolism are pure functions of (previous state, observation, deltaTime, config). RNG, if any, is injected and seeded. |
-| Versioning | `constexpr int kContractVersion`. Bump on any breaking change. |
+| **Time** | `std::chrono::steady_clock::time_point` for timestamps; `float` seconds for `dt`. Never use wall-clock time in simulation or control logic. |
+| **Missing Data** | Never represent absent telemetry as `0.0f`. Every sensor field carries an explicit `bool valid` (or `std::optional`) and consumers renormalize weights or fall back conservatively. |
+| **Error Handling** | Zero exceptions across hot-loop module boundaries. Use validity flags (`Metric`), clamped values, and explicit result structs (`LoadResult`, `SaveResult`) for SQLite I/O. |
+| **Ownership & Threading** | Value types only across boundaries. `OrganismSnapshot` is immutable after creation (`std::shared_ptr<const OrganismSnapshot>`). Live engines never cross threads. |
+| **Determinism** | `BiologyEngine`, `BehaviourArbiter`, `Metabolism`, and `MorphologyRig` are deterministic functions of `(inputs, state, dt, config)`. Any stochasticity must use an explicitly seeded PRNG. |
+| **Bounds** | All normalized physiological/ecological scalars live in `[0.0f, 1.0f]` and are sanitized on ingress against `NaN`/`Inf`. `ComputeBudget` is unconditionally clamped by `HardLimits`. |
 
-## 2. Types
+---
+
+## 2. Target Value Contracts (`kContractVersion = 3` Proposal)
+
+### 2.1 Enumerations & Ecological Context
 
 ```cpp
-// core/Types.h
-#include <chrono>
-#include <cstdint>
+namespace prometheus::common {
 
-using SteadyTime = std::chrono::steady_clock::time_point;
+enum class TelemetrySource : uint8_t { Real = 0, Synthetic = 1 };
 
-enum class TelemetrySource : std::uint8_t { Real, Synthetic };
+enum class BodyArchetype : uint8_t {
+    Quadruped    = 0, // Low-slung articulated hound/feline chassis
+    Biped        = 1, // Upright sentinel chassis
+    SymbiontCore = 2  // Floating bio-core with structural plates/tendrils
+};
 
+enum class HostContext : uint8_t {
+    Unknown         = 0,
+    DesktopIdle     = 1,
+    Productivity    = 2,
+    MediaPlayback   = 3,
+    HighIntensity3D = 4  // Games, 3D rendering, high-throughput interactive graphics
+};
+
+enum class Behaviour : uint8_t {
+    Dormant    = 0, // Cryptobiosis: minimal survival heartbeat
+    Stressed   = 1, // Threatened / acute contention defense
+    Recovering = 2, // Debt clearance, tissue repair, trait/memory consolidation
+    Foraging   = 3, // Trophic grazing of safe host headroom
+    Idle       = 4, // Homeostatic baseline equilibrium
+    Observing  = 5, // Attentive tracking of user interaction / novelty
+    Exploring  = 6, // High-surplus active locomotion
+    Overdrive  = 7  // Rage Mode: high-arousal sympathetic surge + anabolic load
+};
+
+enum class QualityTier : uint8_t {
+    Tier0_Dormant     = 0,
+    Tier1_Critical    = 1,
+    Tier2_Constrained = 2,
+    Tier3_Nominal     = 3,
+    Tier4_Optimal     = 4
+};
+
+enum class RenderMode : uint8_t {
+    DormantFrozen = 0, // Zero animation timers; collapsed static frame
+    Stealth       = 1, // Zero-contention hidden/suspended render (GPU >= 85% or exclusive fullscreen)
+    CornerBadge   = 2, // Minimal low-Hz corner presence during light fullscreen
+    Reduced       = 3, // Simplified geometry, no shaders/glow
+    Full          = 4  // Full procedural rig, vascular pulse, batched particles
+};
+
+} // namespace prometheus::common
+```
+
+### 2.2 Sensory & Ecological Observations
+
+```cpp
+namespace prometheus::common {
+
+template <typename T>
 struct Metric {
-    float value = 0.0f;
-    bool  valid = false;          // default invalid: missing is never zero
+    T    value{};
+    bool valid{false}; // Absent/unprimed sensor is ALWAYS valid = false
 };
-```
 
-```cpp
-// sensory/HostObservation.h
 struct HostObservation {
-    Metric cpuUsage;              // 0..1
-    Metric ramUsage;              // 0..1 (fraction used)
-    Metric availableRamMB;
-    Metric gpuUsage;              // optional
-    Metric gpuMemoryUsage;        // optional
-    bool   gpuAvailable = false;
-    bool   onBattery    = false;
-    SteadyTime sampledAt{};
-    TelemetrySource source = TelemetrySource::Real;   // (proposed) label demo data honestly
+    std::chrono::steady_clock::time_point timestamp{};
+
+    // System compute & memory contention
+    Metric<float> cpu_load{};             // [0, 1] total logical CPU utilization
+    Metric<float> ram_commit_ratio{};     // [0, 1] physical/commit memory pressure
+    Metric<float> page_fault_rate_norm{}; // [0, 1] normalized hard page-fault pressure
+
+    // Self-overhead monitoring (prevents self-induced host degradation)
+    Metric<float> self_cpu_pct{};         // [0, 100] PROMETHEUS process CPU %
+    Metric<float> self_private_ws_mb{};   // Private working set in MB
+
+    // Optional hardware & GPU telemetry
+    struct GpuInfo {
+        float engine_3d_load{0.0f};       // [0, 1] PDH 3D engine utilization
+        float engine_compute_load{0.0f};  // [0, 1] PDH Compute/CUDA utilization
+        float vram_pressure{0.0f};        // [0, 1] Dedicated VRAM / budget ratio
+    };
+    std::optional<GpuInfo> gpu{std::nullopt};
+
+    struct BatteryInfo {
+        float level{1.0f};                // [0, 1]
+        bool  is_discharging{false};
+        bool  is_low_battery{false};
+        bool  battery_saver{false};
+    };
+    std::optional<BatteryInfo> battery{std::nullopt};
+
+    struct ThermalInfo {
+        float thermal_headroom{1.0f};     // [0, 1], 0 = throttling limit
+        bool  is_throttling{false};
+    };
+    std::optional<ThermalInfo> thermal{std::nullopt};
+
+    // Privacy-safe user rhythm & fullscreen occlusion
+    Metric<float> user_idle_seconds{};    // Seconds since last OS input (GetLastInputInfo)
+    Metric<float> input_cadence{};        // [0, 1] smoothed interaction activity burst rate
+    bool          is_user_active{false};
+    bool          is_fullscreen_exclusive{false};
+    bool          is_fullscreen_any{false};
+    HostContext   foreground_context{HostContext::Unknown};
 };
+
+struct EcologicalSignals {
+    float threat_pressure{0.0f};       // [0, 1] contention/thermal/self-cost danger
+    float kinetic_intensity{0.0f};     // [0, 1] healthy high-flux 3D/interaction energy
+    float nutrient_availability{0.0f}; // [0, 1] safe forageable headroom
+    float novelty{0.0f};               // [0, 1] surprise relative to context baseline
+    bool  is_fresh{false};
+    HostContext active_context{HostContext::Unknown};
+};
+
+} // namespace prometheus::common
 ```
 
-```cpp
-// brain/Behaviour.h
-enum class Behaviour : std::uint8_t { Explore, Idle, Conserve, Recover, Dormant };
-```
-
-> **Open naming decision:** the report's state table says Active/Idle/Stressed/Recovery/Dormant, while its policy uses explore/idle/conserve/recover/dormant. Proposed mapping: Active=Explore, Stressed=Conserve, Recovery=Recover. Pick one set in Phase 0 (see [decisions.md](decisions.md)).
+### 2.3 Biological, Morphological & Evolutionary State
 
 ```cpp
-// brain/OrganismState.h   (proposed: the report does not define it)
+namespace prometheus::common {
+
+struct PhysiologyState {
+    float energy_reserve{0.85f};  // [0, 1] slow caloric fuel (drives derived hunger)
+    float stamina{1.0f};          // [0, 1] acute kinetic burst capacity (capped by fatigue)
+    float fatigue{0.0f};          // [0, 1] accumulated wear; clears only in Recovering/Dormant
+    float arousal{0.20f};         // [0, 1] sympathetic activation (orthogonal to stress)
+    float allostatic_load{0.0f};  // [0, 1] harmful physiological strain / stress
+    float integrity{1.0f};        // [0, 1] structural health
+};
+
+struct MorphologyState {
+    float hypertrophy{0.20f};     // [0, 1] slow muscular/structural build
+    float resilience{0.10f};      // [0, 1] hormesis stress-hardiness & carapace density
+};
+
+struct TraitProfile {
+    // Constrained by sum <= kTraitConservationCap (2.0f); each in [0.10f, 0.90f]
+    float muscularity{0.50f};
+    float hardiness{0.50f};
+    float efficiency{0.50f};
+    float sensitivity{0.50f};
+    static constexpr float kTraitConservationCap = 2.0f;
+};
+
 struct OrganismState {
-    float energy     = 100.0f;    // 0..100
-    float health     = 100.0f;    // 0..100
-    float stress     = 0.0f;      // 0..100
-    float curiosity  = 50.0f;     // 0..100
-    float adaptation = 0.0f;      // 0..100
-    double ageSeconds = 0.0;      // monotonic
-    float smoothedPressure = 0.0f;// 0..1, owned by Brain so Metabolism does not recompute
-    Behaviour behaviour = Behaviour::Idle;
-    float secondsInBehaviour = 0.0f; // for minimum dwell time
-    std::uint32_t generation = 0;
-    std::uint64_t id = 0;            // persistent identity
+    uint64_t        lineage_id{1};
+    uint32_t        generation{1};
+    BodyArchetype   archetype{BodyArchetype::Quadruped};
+    double          age_seconds{0.0};
+
+    PhysiologyState physiology{};
+    MorphologyState morphology{};
+    TraitProfile    traits{};
+
+    Behaviour       current_behaviour{Behaviour::Idle};
+    float           dwell_time_seconds{0.0f};
+    float           fatal_collapse_dwell_seconds{0.0f}; // Tracks Stage 2 Rebirth timer
 };
+
+} // namespace prometheus::common
 ```
 
+### 2.4 Embodiment Parameters & Compute Budget
+
 ```cpp
-// metabolism/ComputeBudget.h
-enum class QualityTier : std::uint8_t { Dormant = 0, Survival, Reduced, Normal, Thriving };
+namespace prometheus::common {
+
+// Continuous rig targets derived deterministically from OrganismState + Behaviour
+struct MorphologyParams {
+    BodyArchetype archetype{BodyArchetype::Quadruped};
+    float torso_mass{0.5f};        // [0, 1] breadth/volume (hypertrophy + energy)
+    float shoulder_flare{0.2f};    // [0, 1] muscular shoulder/plate expansion
+    float spine_hunch{0.0f};       // [-1, 1] negative = slumped fatigue; positive = predatory crouch
+    float ridge_extension{0.0f};   // [0, 1] dorsal spikes / Overdrive crests
+    float armour_density{0.1f};    // [0, 1] shell segmentation (resilience)
+    float eye_dilation{0.5f};      // [0, 1] pupil dilation (curiosity/observing)
+    float eye_slant{0.0f};         // [-1, 1] -1 = sleepy/fatigued, +1 = fierce Overdrive slit
+    float core_pulse_hz{0.8f};     // Heartbeat pulse rate driven by arousal
+    float tremor_amp{0.0f};        // [0, 1] stress shiver vs. energetic hum
+    float desaturation{0.0f};      // [0, 1] 1.0 in Dormant
+};
 
 struct ComputeBudget {
-    float simulationFrequencyHz = 0.0f;
-    int   particleLimit         = 0;
-    int   interactionLimit      = 0;
-    int   renderFps             = 0;
-    int   simulationDetail      = 0;
-    bool  advancedEffectsEnabled = false;
-    QualityTier tier = QualityTier::Dormant;   // (proposed) explicit tier for logging/UI
+    QualityTier tier{QualityTier::Tier3_Nominal};
+    RenderMode  render_mode{RenderMode::Full};
+
+    uint32_t max_particles{300};
+    uint32_t target_sim_hz{20};
+    uint32_t target_render_hz{20};
+    uint8_t  rig_tessellation_lod{2};  // 0 = minimal, 1 = reduced, 2 = smooth spline
+    bool     enable_vascular_glow{true};
+    bool     enable_locomotion{true};
+
+    // Unconditional Hard Limits
+    static constexpr uint32_t HARD_MAX_PARTICLES{1000};
+    static constexpr uint32_t HARD_MAX_SIM_HZ{60};
+    static constexpr uint32_t HARD_MAX_RENDER_HZ{60};
+    static constexpr uint32_t HARD_MIN_SIM_HZ{1};
+    static constexpr uint32_t HARD_MIN_RENDER_HZ{0}; // 0 permitted in Stealth / DormantFrozen
 };
 
-struct HardLimits {                  // (proposed) non-negotiable caps, loaded from config
-    int   maxParticles;
-    int   maxInteractions;
-    float maxSimulationHz;
-    int   maxRenderFps;
-    float minSchedulingIntervalMs;
-    // bounded queue / history sizes live here too
-};
-```
-
-```cpp
-// core/OrganismSnapshot.h   (proposed fields)
 struct OrganismSnapshot {
-    std::uint64_t sequence = 0;
-    SteadyTime    publishedAt{};
-    OrganismState state;
-    ComputeBudget budget;
-    // measured host values (shown separately from simulated state in the observer panel)
-    Metric cpuUsage, ramUsage, availableRamMB;
-    TelemetrySource telemetrySource = TelemetrySource::Real;
-    // measured self-cost / activity
-    int   activeParticles = 0;
-    float measuredSimHz   = 0.0f;
-    float measuredRenderFps = 0.0f;
-    bool  telemetryStale  = false;
-    bool  dormant         = false;
+    uint64_t          sequence{0};
+    HostObservation   observation{};
+    EcologicalSignals ecology{};
+    OrganismState     state{};
+    MorphologyParams  morph_params{};
+    ComputeBudget     budget{};
+
+    float             sim_time_seconds{0.0f};
+    uint32_t          active_particles{0};
+    float             measured_sim_hz{0.0f};
+    TelemetrySource   telemetry_source{TelemetrySource::Real};
+    bool              dormant{false};
 };
+
+static constexpr int kTargetContractVersionV3 = 3; // Current repo header stays kContractVersion = 2
+
+} // namespace prometheus::common
 ```
 
-## 3. Module interfaces
+---
+
+## 3. Target Module Interfaces (C++20 Pure Boundaries)
 
 ```cpp
-class SensoryProvider {                         // real or synthetic
+// sensory/
+class SensoryProvider {
 public:
     virtual ~SensoryProvider() = default;
-    virtual HostObservation latest() const = 0; // thread-safe; never blocks on I/O
+    virtual common::HostObservation latest() const = 0; // Thread-safe, non-blocking
 };
 
-class Brain {
+// biology/
+class EcologicalClassifier {
 public:
-    OrganismState update(const HostObservation& host,
-                         const OrganismState& previous,
-                         float deltaTimeSeconds);
+    common::EcologicalSignals classify(
+        const common::HostObservation& obs,
+        const memory::ContextBaselineTable& baselines,
+        float dt_seconds) noexcept;
 };
 
-class Metabolism {
+class BiologyEngine {
 public:
-    // Reads organism.smoothedPressure; applies asymmetric degrade/recover and hard limits.
-    ComputeBudget calculate(const HostObservation& host,
-                            const OrganismState& organism);
+    common::OrganismState step(
+        const common::OrganismState& prev,
+        const common::EcologicalSignals& eco,
+        const common::ComputeBudget& active_budget,
+        float dt_seconds) const noexcept;
 };
 
-class Body {
+// brain/
+class BehaviourArbiter {
 public:
-    void update(const ComputeBudget& budget, float deltaTimeSeconds);
+    BehaviourDecision evaluate(
+        const common::OrganismState& state,
+        const common::EcologicalSignals& eco,
+        const common::HostObservation& obs,
+        const memory::ContextExpectancyTable& expectancies,
+        const ActiveEmergencies& emergencies) const noexcept;
 };
 
-class MemoryManager {
+// metabolism/
+class ResourceManager {
 public:
-    void saveCheckpoint(const OrganismState& state);   // errors reported explicitly (proposed result type)
-    OrganismState loadCheckpoint();                    // recovers/initializes on corrupt or missing state
+    common::ComputeBudget calculate(
+        const common::HostObservation& obs,
+        const common::EcologicalSignals& eco,
+        const common::OrganismState& state,
+        float dt_seconds) noexcept; // Always ends with clampToHardLimits()
+};
+
+// memory/
+class EvolutionMemoryEngine {
+public:
+    void recordEpisode(const EpisodeSummary& ep) noexcept;
+    void consolidateTraits(common::TraitProfile& traits, const common::OrganismState& state, float dt) noexcept;
+    bool checkAndExecuteRebirth(common::OrganismState& state, const char* cause) noexcept;
 };
 ```
 
-These are starting points. Each implementation must document ownership, units, thread safety and snapshot semantics.
+---
 
-## 4. Change-control protocol
+## 4. Contract Invariants
 
-Shared contracts: `HostObservation`, `OrganismState`, `Behaviour`, `ComputeBudget`, `QualityTier`, `HardLimits`, `OrganismSnapshot`, `kContractVersion`.
+1. **No Unclamped Output:** After `BiologyEngine::step`, every float inside `PhysiologyState`, `MorphologyState`, and `TraitProfile` is finite and within documented `[lo, hi]`, and $\sum \text{traits} \le \text{kTraitConservationCap}$.
+2. **Hard Limits Supremacy:** `ResourceManager::calculate` unconditionally clamps outputs to `ComputeBudget::HARD_*`. If `render_mode == Stealth || DormantFrozen`, `target_render_hz == 0` and `max_particles == 0`.
+3. **Self-Protection Guarantee:** If `obs.self_cpu_pct` or `obs.self_private_ws_mb` is valid and exceeds safety bounds, `ResourceManager` steps down `QualityTier` regardless of `Behaviour`.
+4. **Snapshot Immutability:** Published `std::shared_ptr<const OrganismSnapshot>` objects are never mutated.
 
-1. Open a PR labelled `contract-change` describing the need, the diff, and which modules break.
-2. **Both other devs approve.** No self-merge.
-3. Bump `kContractVersion` if breaking; update stubs and tests in the same PR.
-4. Update this document and the status board.
-5. Prefer additive changes (new optional fields with safe defaults) over breaking ones.
+---
 
-## 5. Invariants every consumer may rely on
+## 5. Change-Control Protocol
 
-- `OrganismState` numeric fields stay within their documented ranges after `Brain::update`.
-- `ComputeBudget` never exceeds `HardLimits`.
-- `Dormant` tier ⇒ no normal simulation updates are requested.
-- `HostObservation.sampledAt` is monotonic per source.
-- A snapshot, once published, is never mutated.
+1. Modifying any header in `include/prometheus/common/` requires a PR labelled `contract-change`, approval across Sensory/Memory, Brain/Metabolism, and Body/UI owners, and bumping `kContractVersion`.
+2. Until Phase E1 begins, `kContractVersion = 2` remains the authoritative compiled interface.

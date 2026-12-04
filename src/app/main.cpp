@@ -3,29 +3,35 @@
 #include <QQmlContext>
 #include <QString>
 #include <QMetaObject>
+#include <QQmlEngine>
 
+#include "prometheus/ui/OrganismBodyItem.hpp"
 #include "prometheus/ui/OrganismViewModel.hpp"
 #include "prometheus/core/RuntimeCoordinator.hpp"
 #include "prometheus/common/ComputeBudget.hpp"
 
 #include <optional>
+#include <string>
 
 Q_DECLARE_METATYPE(std::shared_ptr<const prometheus::common::OrganismSnapshot>)
 
 namespace {
 
-/// Parse --fixed-tier N from argv.
-/// Valid values: 0 (Dormant) through 4 (Optimal).
-/// Returns nullopt if the flag is absent or the value is invalid.
 std::optional<prometheus::common::QualityTier> parseFixedTier(const QStringList& args) {
-    int idx = args.indexOf(QStringLiteral("--fixed-tier"));
+    const int idx = args.indexOf(QStringLiteral("--fixed-tier"));
     if (idx < 0 || idx + 1 >= args.size()) return std::nullopt;
-
     bool ok = false;
-    int val = args[idx + 1].toInt(&ok);
+    const int val = args[idx + 1].toInt(&ok);
     if (!ok || val < 0 || val > 4) return std::nullopt;
-
     return static_cast<prometheus::common::QualityTier>(val);
+}
+
+std::string parseSyntheticCurve(const QStringList& args) {
+    const int idx = args.indexOf(QStringLiteral("--synthetic-curve"));
+    if (idx >= 0 && idx + 1 < args.size()) {
+        return args[idx + 1].toStdString();
+    }
+    return "gaming-surge";
 }
 
 } // namespace
@@ -33,29 +39,25 @@ std::optional<prometheus::common::QualityTier> parseFixedTier(const QStringList&
 int main(int argc, char* argv[]) {
     QGuiApplication app(argc, argv);
     app.setApplicationName("PROMETHEUS");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
+    // Allow RenderMode::Stealth to hide the tool window during fullscreen games without exiting
+    app.setQuitOnLastWindowClosed(false);
 
     const QStringList args = app.arguments();
-
-    // --synthetic  : use scripted telemetry (REQ-SENSE-03)
     const bool syntheticMode = args.contains(QStringLiteral("--synthetic"));
-
-    // --fixed-tier N : pin Metabolism to tier N — disables adaptive behaviour
-    //                  Used for the fixed-complexity benchmark baseline (TASK-4.2)
-    const auto fixedTier = parseFixedTier(args);
+    const auto fixedTier     = parseFixedTier(args);
+    const std::string curve  = parseSyntheticCurve(args);
 
     if (fixedTier.has_value()) {
-        // Log this clearly so benchmark output cannot be confused with adaptive runs
         qInfo("[PROMETHEUS] Fixed-complexity mode: tier %d (adaptive behaviour disabled)",
               static_cast<int>(*fixedTier));
     }
 
     qRegisterMetaType<std::shared_ptr<const prometheus::common::OrganismSnapshot>>();
+    qRegisterMetaType<prometheus::common::BodyArchetype>();
+    qmlRegisterType<prometheus::ui::OrganismBodyItem>("Prometheus.Visual", 1, 0, "OrganismBodyItem");
 
-    // ---- ViewModel ----
     prometheus::ui::OrganismViewModel viewModel;
-
-    // ---- Runtime Coordinator ----
     prometheus::core::RuntimeCoordinator coordinator;
 
     coordinator.setSnapshotCallback(
@@ -67,9 +69,13 @@ int main(int argc, char* argv[]) {
         }
     );
 
-    coordinator.start(syntheticMode, fixedTier);
+    QObject::connect(&viewModel, &prometheus::ui::OrganismViewModel::archetypeRequested,
+                     &app, [&coordinator](prometheus::common::BodyArchetype arch) {
+        coordinator.requestArchetype(arch);
+    });
 
-    // ---- QML engine ----
+    coordinator.start(syntheticMode, fixedTier, curve, viewModel.startupArchetype());
+
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("vm", &viewModel);
     engine.rootContext()->setContextProperty("syntheticModeEnabled", syntheticMode);

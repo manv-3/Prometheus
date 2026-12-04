@@ -1,43 +1,38 @@
 #pragma once
 
+#include "prometheus/common/EcologyMemory.hpp"
 #include "prometheus/common/OrganismState.hpp"
-#include <memory>
-#include <string>
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
 
 namespace prometheus::memory {
 
 enum class SaveTrigger : uint8_t {
-    DormancyEntry,
+    DormancyEntry = 0,
     DormancyExit,
     BehaviourTransition,
     Periodic,
-    CleanShutdown
+    CleanShutdown,
+    CellularRebirth
 };
 
-/// Current schema version. Bump on breaking schema changes.
-static constexpr int32_t kSchemaVersion = 1;
+static constexpr int32_t kSchemaVersion = 2;
 
-/**
- * @brief Result of a loadCheckpoint operation.
- */
 struct LoadResult {
-    common::OrganismState state{};
-    bool found{false};      // true if a valid checkpoint was loaded
-    bool corrupted{false};  // true if the DB was corrupt and we fell back to new
-    int32_t schemaVersion{0};
+    common::OrganismState      state{};
+    common::ContextMemoryTable contextTable{};
+    uint32_t                   nextEpisodeSlot{0};
+    bool                       found{false};
+    bool                       corrupted{false};
+    int32_t                    schemaVersion{0};
 };
 
 /**
- * @brief Persists organism identity, events, and checkpoints to SQLite.
- *
- * All DB work runs on the calling thread (the persistence worker in Phase 3).
- * Never called from the GUI or render thread.
- *
- * Schema is versioned; migration and corrupt-state recovery handled at startup.
- * Checkpoint writes use transactions + atomic replacement.
- *
- * STATUS: Phase 2 — TASK-2.4 real implementation.
+ * @brief Persists organism lineage, physiology, morphology, constrained traits,
+ *        context baselines, 256-entry episodic ring buffer, and lineage archive
+ *        in SQLite WAL mode with automatic v1 -> v2 migration.
  */
 class MemoryManager {
 public:
@@ -47,29 +42,30 @@ public:
     MemoryManager(const MemoryManager&) = delete;
     MemoryManager& operator=(const MemoryManager&) = delete;
 
-    /// Load the last valid checkpoint before simulation starts.
-    /// Returns found=false if none exists; corrupted=true if DB was corrupt.
     [[nodiscard]] LoadResult loadCheckpoint();
 
-    /// Save a checkpoint. Uses a transaction; atomic replacement.
-    /// @param state Current organism state.
-    /// @param trigger Why the checkpoint is being saved (for the events log).
-    void saveCheckpoint(const common::OrganismState& state, SaveTrigger trigger);
+    void saveCheckpoint(
+        const common::OrganismState& state,
+        SaveTrigger trigger,
+        const common::ContextMemoryTable* contextTable = nullptr,
+        const common::EpisodeSummary* completedEpisode = nullptr,
+        const common::LineageArchiveRecord* rebirthRecord = nullptr);
 
-    /// Get the current schema version of the database (0 if not yet created).
-    [[nodiscard]] int32_t schemaVersion() const noexcept { return schemaVersion_; }
+    [[nodiscard]] uint32_t episodeCount() const noexcept;
+    [[nodiscard]] uint32_t lineageArchiveCount() const noexcept;
+    [[nodiscard]] int32_t  schemaVersion() const noexcept { return schemaVersion_; }
 
-    /// Close the database. Called by destructor; safe to call manually.
     void close();
 
 private:
     void openDatabase();
-    void createSchema();
-    void migrateSchema();
+    void createSchemaV2();
+    void migrateFromV1IfNeeded();
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
-    int32_t schemaVersion_{0};
+    int32_t  schemaVersion_{0};
+    uint32_t nextEpisodeSlot_{0};
 };
 
 } // namespace prometheus::memory

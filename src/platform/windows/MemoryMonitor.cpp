@@ -1,56 +1,94 @@
 #include "prometheus/platform/windows/MemoryMonitor.hpp"
 
-// Win32 headers confined to this translation unit (tech.md module dependency
-// rule: only platform/windows/ owns Win32 calls).
 #include <windows.h>
+#include <psapi.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 
+#include <algorithm>
 #include <memory>
 
 namespace prometheus::platform::windows {
 
-// TASK-1.2 — real RAM availability via GlobalMemoryStatusEx.
-//
-//   usageFraction = 1 - (ullAvailPhys / ullTotalPhys)   (fraction of physical RAM in use)
-//   availableMB   = ullAvailPhys / (1024*1024)         (absolute headroom in MB)
-//
-// GlobalMemoryStatusEx is stateless (needs no handle), so Impl is empty. On API
-// failure every field returns valid=false — missing telemetry is never zero
-// (tech.md hard rule / AGENTCONTEXT #2).
-struct MemoryMonitor::Impl {};  // stateless
+namespace {
+constexpr double kThrashPagesPerSecCeiling = 500.0; // initial, to be tuned
+}
+
+struct MemoryMonitor::Impl {
+    PDH_HQUERY   query{nullptr};
+    PDH_HCOUNTER pageCounter{nullptr};
+    bool         pdhReady{false};
+    bool         firstPdhCall{true};
+
+    Impl() {
+        if (PdhOpenQueryA(nullptr, 0, &query) != ERROR_SUCCESS) {
+            query = nullptr;
+            return;
+        }
+        if (PdhAddEnglishCounterA(query, "\\Memory\\Pages Input/sec", 0, &pageCounter) != ERROR_SUCCESS) {
+            PdhCloseQuery(query);
+            query = nullptr;
+            pageCounter = nullptr;
+            return;
+        }
+        pdhReady = true;
+    }
+
+    ~Impl() {
+        if (query) {
+            PdhCloseQuery(query);
+            query = nullptr;
+        }
+    }
+};
 
 MemoryMonitor::MemoryMonitor() : impl_(std::make_unique<Impl>()) {}
 MemoryMonitor::~MemoryMonitor() = default;
 
 MemoryReading MemoryMonitor::sample() const noexcept {
+    MemoryReading out{};
+
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
-
-    if (!GlobalMemoryStatusEx(&status)) {
-        // GetLastError() is available but we do not throw or return it across
-        // the hot-loop boundary; just signal absence on every field.
-        return MemoryReading{0.0f, false, 0.0f, false};
+    if (GlobalMemoryStatusEx(&status) && status.ullTotalPhys > 0) {
+        const double frac = 1.0 - (static_cast<double>(status.ullAvailPhys) /
+                                   static_cast<double>(status.ullTotalPhys));
+        const double availMb = static_cast<double>(status.ullAvailPhys) / (1024.0 * 1024.0);
+        out.usageFraction  = std::clamp(static_cast<float>(frac), 0.0f, 1.0f);
+        out.usageValid     = true;
+        out.availableMB    = static_cast<float>(std::max(0.0, availMb));
+        out.availableValid = true;
     }
 
-    const DWORDLONG total = status.ullTotalPhys;
-    const DWORDLONG avail = status.ullAvailPhys;
-
-    if (total == 0) {
-        // Degenerate host report — avoid divide-by-zero.
-        return MemoryReading{0.0f, false, 0.0f, false};
+    PERFORMANCE_INFORMATION perf{};
+    perf.cb = sizeof(perf);
+    if (GetPerformanceInfo(&perf, sizeof(perf)) && perf.CommitLimit > 0) {
+        const double ratio = static_cast<double>(perf.CommitTotal) /
+                             static_cast<double>(perf.CommitLimit);
+        out.commitRatio = std::clamp(static_cast<float>(ratio), 0.0f, 1.0f);
+        out.commitValid = true;
+    } else if (out.usageValid) {
+        out.commitRatio = out.usageFraction;
+        out.commitValid = true;
     }
 
-    const double usageFraction = 1.0 - (static_cast<double>(avail) / static_cast<double>(total));
-    const double availableMB   = static_cast<double>(avail) / (1024.0 * 1024.0);
+    if (impl_->pdhReady && impl_->query && impl_->pageCounter) {
+        if (PdhCollectQueryData(impl_->query) == ERROR_SUCCESS) {
+            if (impl_->firstPdhCall) {
+                impl_->firstPdhCall = false;
+            } else {
+                PDH_FMT_COUNTERVALUE val{};
+                if (PdhGetFormattedCounterValue(impl_->pageCounter, PDH_FMT_DOUBLE, nullptr, &val) == ERROR_SUCCESS &&
+                    (val.CStatus & 0x80000000u) == 0u) {
+                    const double norm = std::max(0.0, val.doubleValue) / kThrashPagesPerSecCeiling;
+                    out.pageFaultRateNorm = std::clamp(static_cast<float>(norm), 0.0f, 1.0f);
+                    out.pageFaultValid = true;
+                }
+            }
+        }
+    }
 
-    // Clamp usage to [0,1] defensively against implausible host reports.
-    float usage = static_cast<float>(usageFraction);
-    if (usage < 0.0f) usage = 0.0f;
-    if (usage > 1.0f) usage = 1.0f;
-
-    return MemoryReading{
-        usage, true,
-        static_cast<float>(availableMB), true
-    };
+    return out;
 }
 
 } // namespace prometheus::platform::windows

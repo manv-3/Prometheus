@@ -10,77 +10,80 @@
 namespace prometheus::ui {
 
 /**
- * @brief Thin QObject ViewModel between the simulation and QML.
- *
- * Receives immutable OrganismSnapshots from the simulation thread via a
- * queued signal (never a direct call — REQ-UI-01). Exposes read-only
- * Q_PROPERTYs to QML. QML never touches simulation objects or Windows handles.
- *
- * Animation properties (animState, animPulse) and character selection
- * (characterId, characterSource, availableCharacters) are view-layer state
- * inside the UI module. They do NOT affect OrganismState or any simulation
- * contract — they are purely presentational.
+ * @brief Thin QObject ViewModel bridging immutable OrganismSnapshots to QML
+ *        and OrganismBodyItem. Never touches simulation internals directly.
  */
 class OrganismViewModel : public QObject {
     Q_OBJECT
 
-    // ---- Core drives [0.0, 1.0] ----
-    Q_PROPERTY(float energy        READ energy        NOTIFY snapshotChanged)
-    Q_PROPERTY(float stress        READ stress        NOTIFY snapshotChanged)
-    Q_PROPERTY(float health        READ health        NOTIFY snapshotChanged)
-    Q_PROPERTY(float curiosity     READ curiosity     NOTIFY snapshotChanged)
-    Q_PROPERTY(float adaptation    READ adaptation    NOTIFY snapshotChanged)
+    // ---- Fast Physiology [0.0, 1.0] ----
+    Q_PROPERTY(float energyReserve     READ energyReserve     NOTIFY snapshotChanged)
+    Q_PROPERTY(float stamina           READ stamina           NOTIFY snapshotChanged)
+    Q_PROPERTY(float fatigue           READ fatigue           NOTIFY snapshotChanged)
+    Q_PROPERTY(float arousal           READ arousal           NOTIFY snapshotChanged)
+    Q_PROPERTY(float allostaticLoad    READ allostaticLoad    NOTIFY snapshotChanged)
+    Q_PROPERTY(float integrity         READ integrity         NOTIFY snapshotChanged)
+    Q_PROPERTY(float hunger            READ hunger            NOTIFY snapshotChanged)
+    Q_PROPERTY(float internalStability READ internalStability NOTIFY snapshotChanged)
 
-    // ---- Host pressure [0.0, 1.0] ----
-    Q_PROPERTY(float pressure      READ pressure      NOTIFY snapshotChanged)
+    // ---- Slow Morphology & Lineage ----
+    Q_PROPERTY(float  hypertrophy   READ hypertrophy   NOTIFY snapshotChanged)
+    Q_PROPERTY(float  resilience    READ resilience    NOTIFY snapshotChanged)
+    Q_PROPERTY(float  overdriveHeat READ overdriveHeat NOTIFY snapshotChanged)
+    Q_PROPERTY(int    generation    READ generation    NOTIFY snapshotChanged)
+    Q_PROPERTY(int    totalRebirths READ totalRebirths NOTIFY snapshotChanged)
+    Q_PROPERTY(double ageSeconds    READ ageSeconds    NOTIFY snapshotChanged)
 
-    // ---- Behaviour string ----
-    Q_PROPERTY(QString behaviour   READ behaviour     NOTIFY snapshotChanged)
+    // ---- Constrained Traits [0.1, 0.9] ----
+    Q_PROPERTY(float traitMuscularity READ traitMuscularity NOTIFY snapshotChanged)
+    Q_PROPERTY(float traitHardiness   READ traitHardiness   NOTIFY snapshotChanged)
+    Q_PROPERTY(float traitEfficiency  READ traitEfficiency  NOTIFY snapshotChanged)
+    Q_PROPERTY(float traitSensitivity READ traitSensitivity NOTIFY snapshotChanged)
 
-    // ---- Quality tier & budget hint (int 0–4) ----
-    Q_PROPERTY(int qualityTier     READ qualityTier   NOTIFY snapshotChanged)
-    Q_PROPERTY(int targetRenderHz  READ targetRenderHz NOTIFY snapshotChanged)
+    // ---- 4D Ecological Umwelt ----
+    Q_PROPERTY(float   threatPressure       READ threatPressure       NOTIFY snapshotChanged)
+    Q_PROPERTY(float   kineticIntensity     READ kineticIntensity     NOTIFY snapshotChanged)
+    Q_PROPERTY(float   nutrientAvailability READ nutrientAvailability NOTIFY snapshotChanged)
+    Q_PROPERTY(float   novelty              READ novelty              NOTIFY snapshotChanged)
+    Q_PROPERTY(QString activeContext        READ activeContext        NOTIFY snapshotChanged)
 
-    // ---- Simulation metrics ----
-    Q_PROPERTY(int   activeParticles READ activeParticles NOTIFY snapshotChanged)
-    Q_PROPERTY(float measuredSimHz   READ measuredSimHz   NOTIFY snapshotChanged)
-    Q_PROPERTY(float simTimeSeconds  READ simTimeSeconds  NOTIFY snapshotChanged)
+    // ---- Behaviour & Budget ----
+    Q_PROPERTY(QString behaviour       READ behaviour       NOTIFY snapshotChanged)
+    Q_PROPERTY(int     qualityTier     READ qualityTier     NOTIFY snapshotChanged)
+    Q_PROPERTY(QString renderMode      READ renderMode      NOTIFY snapshotChanged)
+    Q_PROPERTY(int     targetRenderHz  READ targetRenderHz  NOTIFY snapshotChanged)
+    Q_PROPERTY(int     activeParticles READ activeParticles NOTIFY snapshotChanged)
+    Q_PROPERTY(float   measuredSimHz   READ measuredSimHz   NOTIFY snapshotChanged)
+    Q_PROPERTY(float   simTimeSeconds  READ simTimeSeconds  NOTIFY snapshotChanged)
 
-    // ---- Host telemetry (for observer panel) ----
-    Q_PROPERTY(float hostCpuPct    READ hostCpuPct    NOTIFY snapshotChanged)
-    Q_PROPERTY(float hostRamPct    READ hostRamPct    NOTIFY snapshotChanged)
-    Q_PROPERTY(bool  hostCpuValid  READ hostCpuValid  NOTIFY snapshotChanged)
-    Q_PROPERTY(bool  hostRamValid  READ hostRamValid  NOTIFY snapshotChanged)
+    // ---- Host & Self Telemetry ----
+    Q_PROPERTY(float hostCpuPct   READ hostCpuPct   NOTIFY snapshotChanged)
+    Q_PROPERTY(float hostRamPct   READ hostRamPct   NOTIFY snapshotChanged)
+    Q_PROPERTY(float hostGpuPct   READ hostGpuPct   NOTIFY snapshotChanged)
+    Q_PROPERTY(float hostVramPct  READ hostVramPct  NOTIFY snapshotChanged)
+    Q_PROPERTY(bool  hostCpuValid READ hostCpuValid NOTIFY snapshotChanged)
+    Q_PROPERTY(bool  hostRamValid READ hostRamValid NOTIFY snapshotChanged)
+    Q_PROPERTY(bool  hostGpuValid READ hostGpuValid NOTIFY snapshotChanged)
+    Q_PROPERTY(float selfCpuPct   READ selfCpuPct   NOTIFY snapshotChanged)
+    Q_PROPERTY(float selfMemoryMb READ selfMemoryMb NOTIFY snapshotChanged)
+    Q_PROPERTY(bool  isFullscreen READ isFullscreen NOTIFY snapshotChanged)
 
-    // ---- Flags ----
-    Q_PROPERTY(bool syntheticMode  READ syntheticMode NOTIFY snapshotChanged)
-    Q_PROPERTY(bool dormant        READ dormant       NOTIFY snapshotChanged)
+    // ---- Mode Flags ----
+    Q_PROPERTY(bool syntheticMode READ syntheticMode NOTIFY snapshotChanged)
+    Q_PROPERTY(bool dormant       READ dormant       NOTIFY snapshotChanged)
+    Q_PROPERTY(bool stealth       READ stealth       NOTIFY snapshotChanged)
+    Q_PROPERTY(bool cornerBadge   READ cornerBadge   NOTIFY snapshotChanged)
 
-    // ---- Animation state (view-layer derived — no simulation contract) ----
-    // animState: fine-grained animation key combining Behaviour + QualityTier.
-    //   Possible values: "dormant", "rest_deep", "rest_light", "idle",
-    //                    "alert", "explore_full", "explore_lite",
-    //                    "stressed_critical", "stressed_mild"
-    // Analogous to Mate-Engine's AvatarAnimatorController state names.
-    Q_PROPERTY(QString animState   READ animState     NOTIFY snapshotChanged)
+    // ---- Derived Animation Helpers ----
+    Q_PROPERTY(QString animState READ animState NOTIFY snapshotChanged)
+    Q_PROPERTY(float   animPulse READ animPulse NOTIFY snapshotChanged)
 
-    // animPulse: magnitude of recent host-pressure spike [0.0, 1.0].
-    // Computed from upward pressure delta and rise above a trailing baseline,
-    // clamped to [0, 1] and suppressed while dormant.
-    // QML uses this to drive "flinch" reactions — analogous to Mate-Engine's
-    // audio-reactive dance mode (BPM spike → dance, pressure spike → flinch).
-    Q_PROPERTY(float animPulse     READ animPulse     NOTIFY snapshotChanged)
+    // ---- Genesis Body Archetype ----
+    Q_PROPERTY(QString      archetypeId         READ archetypeId         NOTIFY archetypeChanged)
+    Q_PROPERTY(QString      archetypeName       READ archetypeName       NOTIFY archetypeChanged)
+    Q_PROPERTY(QVariantList availableArchetypes READ availableArchetypes CONSTANT)
 
-    // ---- Character / avatar selection (UI presentation only) ----
-    Q_PROPERTY(QString      characterId         READ characterId         NOTIFY characterChanged)
-    Q_PROPERTY(QString      characterName       READ characterName       NOTIFY characterChanged)
-    Q_PROPERTY(QString      characterSource     READ characterSource     NOTIFY characterChanged)
-    Q_PROPERTY(QString      characterAccent       READ characterAccent       NOTIFY characterChanged)
-    Q_PROPERTY(QString      customCharacterPath   READ customCharacterPath   NOTIFY characterChanged)
-    Q_PROPERTY(QString      customCharacterSource READ customCharacterSource NOTIFY characterChanged)
-    Q_PROPERTY(QVariantList availableCharacters   READ availableCharacters   CONSTANT)
-
-    // ---- Locomotion & moving animations (Phase 5 — Mate-Engine locomotion/sway/gaze) ----
+    // ---- Locomotion & Moving Gait ----
     Q_PROPERTY(bool    locomotionEnabled   READ locomotionEnabled   WRITE setLocomotionEnabled NOTIFY locomotionConfigChanged)
     Q_PROPERTY(QString locomotionMode      READ locomotionMode      NOTIFY locomotionChanged)
     Q_PROPERTY(bool    isWalking           READ isWalking           NOTIFY locomotionChanged)
@@ -104,113 +107,145 @@ public:
                       const QString& settingsFilePath,
                       QObject* parent = nullptr);
 
-    [[nodiscard]] float   energy()          const noexcept;
-    [[nodiscard]] float   stress()          const noexcept;
-    [[nodiscard]] float   health()          const noexcept;
-    [[nodiscard]] float   curiosity()       const noexcept;
-    [[nodiscard]] float   adaptation()      const noexcept;
-    [[nodiscard]] float   pressure()        const noexcept;
+    // Physiology
+    [[nodiscard]] float energyReserve()     const noexcept;
+    [[nodiscard]] float stamina()           const noexcept;
+    [[nodiscard]] float fatigue()           const noexcept;
+    [[nodiscard]] float arousal()           const noexcept;
+    [[nodiscard]] float allostaticLoad()    const noexcept;
+    [[nodiscard]] float integrity()         const noexcept;
+    [[nodiscard]] float hunger()            const noexcept;
+    [[nodiscard]] float internalStability() const noexcept;
+
+    // Morphology & Lineage
+    [[nodiscard]] float  hypertrophy()   const noexcept;
+    [[nodiscard]] float  resilience()    const noexcept;
+    [[nodiscard]] float  overdriveHeat() const noexcept;
+    [[nodiscard]] int    generation()    const noexcept;
+    [[nodiscard]] int    totalRebirths() const noexcept;
+    [[nodiscard]] double ageSeconds()    const noexcept;
+
+    // Traits
+    [[nodiscard]] float traitMuscularity() const noexcept;
+    [[nodiscard]] float traitHardiness()   const noexcept;
+    [[nodiscard]] float traitEfficiency()  const noexcept;
+    [[nodiscard]] float traitSensitivity() const noexcept;
+
+    // Ecology
+    [[nodiscard]] float   threatPressure()       const noexcept;
+    [[nodiscard]] float   kineticIntensity()     const noexcept;
+    [[nodiscard]] float   nutrientAvailability() const noexcept;
+    [[nodiscard]] float   novelty()              const noexcept;
+    [[nodiscard]] QString activeContext()        const noexcept;
+
+    // Behaviour & Budget
     [[nodiscard]] QString behaviour()       const noexcept;
     [[nodiscard]] int     qualityTier()     const noexcept;
+    [[nodiscard]] QString renderMode()      const noexcept;
     [[nodiscard]] int     targetRenderHz()  const noexcept;
     [[nodiscard]] int     activeParticles() const noexcept;
     [[nodiscard]] float   measuredSimHz()   const noexcept;
     [[nodiscard]] float   simTimeSeconds()  const noexcept;
-    [[nodiscard]] float   hostCpuPct()      const noexcept;
-    [[nodiscard]] float   hostRamPct()      const noexcept;
-    [[nodiscard]] bool    hostCpuValid()    const noexcept;
-    [[nodiscard]] bool    hostRamValid()    const noexcept;
-    [[nodiscard]] bool    syntheticMode()   const noexcept;
-    [[nodiscard]] bool    dormant()         const noexcept;
-    [[nodiscard]] QString animState()       const noexcept;
-    [[nodiscard]] float   animPulse()       const noexcept;
 
-    [[nodiscard]] QString      characterId()         const noexcept;
-    [[nodiscard]] QString      characterName()       const;
-    [[nodiscard]] QString      characterSource()     const;
-    [[nodiscard]] QString      characterAccent()       const;
-    [[nodiscard]] QString      customCharacterPath()   const noexcept;
-    [[nodiscard]] QString      customCharacterSource() const;
-    [[nodiscard]] QVariantList availableCharacters()   const;
+    // Host & Self
+    [[nodiscard]] float hostCpuPct()   const noexcept;
+    [[nodiscard]] float hostRamPct()   const noexcept;
+    [[nodiscard]] float hostGpuPct()   const noexcept;
+    [[nodiscard]] float hostVramPct()  const noexcept;
+    [[nodiscard]] bool  hostCpuValid() const noexcept;
+    [[nodiscard]] bool  hostRamValid() const noexcept;
+    [[nodiscard]] bool  hostGpuValid() const noexcept;
+    [[nodiscard]] float selfCpuPct()   const noexcept;
+    [[nodiscard]] float selfMemoryMb() const noexcept;
+    [[nodiscard]] bool  isFullscreen() const noexcept;
 
-    Q_INVOKABLE bool selectCharacter(const QString& characterId);
-    Q_INVOKABLE bool selectCustomCharacter(const QString& filePathOrUrl);
+    // Flags
+    [[nodiscard]] bool syntheticMode() const noexcept;
+    [[nodiscard]] bool dormant()       const noexcept;
+    [[nodiscard]] bool stealth()       const noexcept;
+    [[nodiscard]] bool cornerBadge()   const noexcept;
 
-    [[nodiscard]] bool    locomotionEnabled()   const noexcept;
-    [[nodiscard]] QString locomotionMode()      const;
-    [[nodiscard]] bool    isWalking()           const noexcept;
-    [[nodiscard]] int     facingDir()           const noexcept;
-    [[nodiscard]] float   walkPhase()           const noexcept;
-    [[nodiscard]] float   walkIntensity()       const noexcept;
-    [[nodiscard]] float   walkSpeed()           const noexcept;
-    [[nodiscard]] float   swayRotation()        const noexcept;
-    [[nodiscard]] float   swayOffsetX()         const noexcept;
-    [[nodiscard]] float   swayOffsetY()         const noexcept;
-    [[nodiscard]] float   gazeLean()            const noexcept;
-    [[nodiscard]] float   gazeShiftX()          const noexcept;
-    [[nodiscard]] int     edgePeekSide()        const noexcept;
-    [[nodiscard]] bool    isSitting()           const noexcept;
-    [[nodiscard]] bool    locomotionNeedsTick() const noexcept;
-    [[nodiscard]] float   targetWindowX()       const noexcept;
+    // Animation helpers
+    [[nodiscard]] QString animState() const noexcept;
+    [[nodiscard]] float   animPulse() const noexcept;
 
-    Q_INVOKABLE void setLocomotionEnabled(bool enabled);
-    Q_INVOKABLE void toggleLocomotion();
-    Q_INVOKABLE bool stepLocomotion(float dtSeconds,
-                                    float windowX,
-                                    float windowY,
-                                    float stageWidth,
-                                    float stageHeight,
-                                    float charBottomOffsetY,
-                                    float workLeft,
-                                    float workTop,
-                                    float workWidth,
-                                    float workHeight,
-                                    bool  dragging,
-                                    bool  interactionBlocked);
+    // Archetype
+    [[nodiscard]] QString      archetypeId()         const noexcept;
+    [[nodiscard]] QString      archetypeName()       const noexcept;
+    [[nodiscard]] QVariantList availableArchetypes() const;
+    [[nodiscard]] common::BodyArchetype startupArchetype() const noexcept { return startupArchetype_; }
 
-    bool stepLocomotionWithCursor(float dtSeconds,
-                                  float windowX,
-                                  float windowY,
-                                  float stageWidth,
-                                  float stageHeight,
-                                  float charBottomOffsetY,
-                                  float workLeft,
-                                  float workTop,
-                                  float workWidth,
-                                  float workHeight,
-                                  bool  dragging,
-                                  bool  interactionBlocked,
-                                  float cursorX,
-                                  float cursorY,
-                                  bool  cursorValid);
+    // Locomotion
+    [[nodiscard]] bool    locomotionEnabled()   const noexcept { return locomotionEnabled_; }
+    [[nodiscard]] QString locomotionMode()      const noexcept;
+    [[nodiscard]] bool    isWalking()           const noexcept { return locomotionOutput_.isWalking; }
+    [[nodiscard]] int     facingDir()           const noexcept { return locomotionOutput_.facingDir; }
+    [[nodiscard]] float   walkPhase()           const noexcept { return locomotionOutput_.walkPhase; }
+    [[nodiscard]] float   walkIntensity()       const noexcept { return locomotionOutput_.walkIntensity; }
+    [[nodiscard]] float   walkSpeed()           const noexcept { return locomotionOutput_.walkSpeedPxPerSec; }
+    [[nodiscard]] float   swayRotation()        const noexcept { return locomotionOutput_.swayRotationDeg; }
+    [[nodiscard]] float   swayOffsetX()         const noexcept { return locomotionOutput_.swayOffsetX; }
+    [[nodiscard]] float   swayOffsetY()         const noexcept { return locomotionOutput_.swayOffsetY; }
+    [[nodiscard]] float   gazeLean()            const noexcept { return locomotionOutput_.gazeLeanDeg; }
+    [[nodiscard]] float   gazeShiftX()          const noexcept { return locomotionOutput_.gazeShiftX; }
+    [[nodiscard]] int     edgePeekSide()        const noexcept { return locomotionOutput_.edgePeekSide; }
+    [[nodiscard]] bool    isSitting()           const noexcept { return locomotionOutput_.isSitting; }
+    [[nodiscard]] bool    locomotionNeedsTick() const noexcept { return locomotionOutput_.needsContinuousTick; }
+    [[nodiscard]] float   targetWindowX()       const noexcept { return locomotionOutput_.targetWindowX; }
+
+    void setLocomotionEnabled(bool enabled);
+
+    /// Thread-safe snapshot read for Scene Graph sync (OrganismBodyItem).
+    [[nodiscard]] std::shared_ptr<const common::OrganismSnapshot> snapshotPtr() const noexcept {
+        return snapshot_;
+    }
 
 public slots:
     void onSnapshotPublished(std::shared_ptr<const common::OrganismSnapshot> snapshot);
 
+    Q_INVOKABLE bool selectArchetype(const QString& id);
+    Q_INVOKABLE void toggleLocomotion();
+    Q_INVOKABLE bool stepLocomotion(
+        float dtSeconds,
+        float windowX,
+        float windowY,
+        float stageWidth,
+        float stageHeight,
+        float charBottomOffsetY,
+        float workLeft,
+        float workTop,
+        float workWidth,
+        float workHeight,
+        bool dragging,
+        bool interactionBlocked);
+
 signals:
     void snapshotChanged();
-    void characterChanged();
+    void archetypeChanged();
+    void archetypeRequested(prometheus::common::BodyArchetype archetype);
     void locomotionChanged();
     void locomotionConfigChanged();
 
 private:
-    void loadCharacterPreference();
-    void saveCharacterPreference() const;
+    void loadPreferences();
+    void savePreferences() const;
 
     std::shared_ptr<const common::OrganismSnapshot> snapshot_;
-    bool  hasBaseline_{false};     // avoids false startup pulse on first snapshot
-    float prevPressure_{0.0f};     // previous sanitized pressure for step-jump detection
-    float trailingPressure_{0.0f}; // slower trailing baseline for smoothed 30 Hz spikes
-    float animPulse_{0.0f};        // cached pulse value updated on each snapshot
 
-    bool    persistenceEnabled_{true};
-    QString settingsFilePath_;
-    QString characterId_{QStringLiteral("cat")};
-    QString customCharacterPath_;
+    bool  hasBaseline_{false};
+    float prevThreat_{0.0f};
+    float trailingThreat_{0.0f};
+    float animPulse_{0.0f};
+    QString animState_{QStringLiteral("idle")};
 
-    LocomotionEngine locomotion_{};
-    LocomotionOutput locomotionOut_{};
+    bool                  persistenceEnabled_{true};
+    QString               settingsFilePath_;
+    common::BodyArchetype startupArchetype_{common::BodyArchetype::Quadruped};
+    QString               archetypeId_{QStringLiteral("quadruped")};
+
     bool             locomotionEnabled_{true};
+    LocomotionEngine locomotionEngine_{};
+    LocomotionOutput locomotionOutput_{};
 };
 
 } // namespace prometheus::ui

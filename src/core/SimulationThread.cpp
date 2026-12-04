@@ -2,286 +2,509 @@
 #include "prometheus/core/RuntimeScheduler.hpp"
 #include "prometheus/sensory/SensorWorker.hpp"
 #include "prometheus/sensory/SyntheticProvider.hpp"
-#include "prometheus/brain/PressureEstimator.hpp"
-#include "prometheus/brain/HomeostasisEngine.hpp"
-#include "prometheus/brain/BehaviourFSM.hpp"
+#include "prometheus/brain/EcologicalClassifier.hpp"
+#include "prometheus/biology/BiologyEngine.hpp"
+#include "prometheus/brain/BehaviourArbiter.hpp"
 #include "prometheus/metabolism/Metabolism.hpp"
+#include "prometheus/memory/EvolutionEngine.hpp"
 #include "prometheus/memory/MemoryManager.hpp"
 #include "prometheus/body/ParticleSystem.hpp"
 
-#include <thread>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <optional>
+#include <thread>
 
 namespace prometheus::core {
 
-// ---------------------------------------------------------------------------
-// Simulation pipeline with persistence and dormancy (Phase 2/3):
-//
-//   SensorWorker → PressureEstimator → BehaviourFSM → HomeostasisEngine
-//                → Metabolism → ParticleSystem → OrganismSnapshot
-//                              ↕
-//                         MemoryManager (checkpoints)
-//
-// Coordinator responsibilities (BehaviourFSM design notes):
-//   - dwell_time_seconds: advanced here, NOT in HomeostasisEngine
-//   - ActiveEmergencies: mutated here from FSM decision deltas
-//   - Dormancy: park the loop, heartbeat, wake on pressure recovery
-//   - Persistence: checkpoint on transitions and clean shutdown
-// ---------------------------------------------------------------------------
+namespace {
+
+struct PersistTask {
+    common::OrganismState                     state{};
+    memory::SaveTrigger                       trigger{memory::SaveTrigger::Periodic};
+    common::ContextMemoryTable                contextTable{};
+    std::optional<common::EpisodeSummary>     episode{};
+    std::optional<common::LineageArchiveRecord> rebirth{};
+};
+
+class AsyncPersistenceWorker {
+public:
+    explicit AsyncPersistenceWorker(const std::string& dbPath)
+        : memory_(dbPath)
+    {}
+
+    ~AsyncPersistenceWorker() { stopAndFlush(); }
+
+    memory::LoadResult loadSync() {
+        return memory_.loadCheckpoint();
+    }
+
+    void start() {
+        if (running_.exchange(true, std::memory_order_relaxed)) return;
+        worker_ = std::thread([this] { run(); });
+    }
+
+    void enqueue(PersistTask task) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        // Bounded queue (max 8): drop redundant periodic saves if busy
+        if (queue_.size() >= 8) {
+            if (task.trigger == memory::SaveTrigger::Periodic) return;
+            for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+                if (it->trigger == memory::SaveTrigger::Periodic) {
+                    queue_.erase(it);
+                    break;
+                }
+            }
+            if (queue_.size() >= 8) {
+                queue_.pop_front();
+            }
+        }
+        queue_.push_back(std::move(task));
+        cv_.notify_one();
+    }
+
+    void stopAndFlush() {
+        if (running_.exchange(false, std::memory_order_relaxed)) {
+            cv_.notify_all();
+            if (worker_.joinable()) {
+                worker_.join();
+            }
+        }
+        // Drain any remaining tasks synchronously on shutdown
+        std::deque<PersistTask> leftover;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            leftover.swap(queue_);
+        }
+        for (const auto& t : leftover) {
+            execute(t);
+        }
+    }
+
+private:
+    void execute(const PersistTask& t) {
+        memory_.saveCheckpoint(
+            t.state,
+            t.trigger,
+            &t.contextTable,
+            t.episode ? &(*t.episode) : nullptr,
+            t.rebirth ? &(*t.rebirth) : nullptr);
+    }
+
+    void run() {
+        while (true) {
+            PersistTask task;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                cv_.wait(lk, [this] {
+                    return !queue_.empty() || !running_.load(std::memory_order_relaxed);
+                });
+                if (queue_.empty() && !running_.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                task = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            execute(task);
+        }
+    }
+
+    memory::MemoryManager   memory_;
+    std::mutex              mtx_;
+    std::condition_variable cv_;
+    std::deque<PersistTask> queue_;
+    std::atomic<bool>       running_{false};
+    std::thread             worker_;
+};
+
+int64_t steadyEpochSeconds() noexcept {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool isSignificantEpisodeBehaviour(common::Behaviour b) noexcept {
+    return b == common::Behaviour::Overdrive ||
+           b == common::Behaviour::Stressed  ||
+           b == common::Behaviour::Dormant   ||
+           b == common::Behaviour::Exploring;
+}
+
+} // namespace
+
 struct SimulationThread::Impl {
-    // Pipeline components (member order matches initializer list)
     std::shared_ptr<sensory::SensoryProvider> provider;
     std::unique_ptr<sensory::SensorWorker>    sensorWorker;
-    brain::PressureEstimator                  pressureEstimator;
-    brain::HomeostasisEngine                  homeostasis;
-    brain::BehaviourFSM                       behaviourFSM;
-    metabolism::Metabolism                    metabolism;
-    memory::MemoryManager                     memoryManager;
-    body::ParticleSystem                      particles;
 
-    // Organism state (owned by this thread)
-    common::OrganismState    state{};
-    brain::ActiveEmergencies activeEmergencies{};
-    float                    simTimeSeconds{0.0f};
+    brain::EcologicalClassifier   classifier;
+    biology::BiologyEngine        biology;
+    brain::BehaviourArbiter       arbiter;
+    metabolism::Metabolism        metabolism;
+    memory::EvolutionEngine       evolution;
+    AsyncPersistenceWorker        persistence;
+    body::ParticleSystem          particles;
 
-    // Tick-rate measurement
-    uint32_t tickCount{0};
-    float    tickAccumSeconds{0.0f};
-    float    measuredSimHz{0.0f};
+    common::OrganismState         state{};
+    common::ContextMemoryTable    contextTable{};
+    common::EcologicalSignals     latestEcology{};
+    common::MorphologyParams      latestMorphParams{};
+    brain::ActiveEmergencies      activeEmergencies{};
 
-    // Periodic checkpoint timer (REQ-MEMORY-02)
-    // Saves every kPeriodicCheckpointIntervalSeconds regardless of transitions.
-    static constexpr float kPeriodicCheckpointIntervalSeconds{60.0f}; // initial, to be tuned
-    float periodicCheckpointAccumSeconds{0.0f};
+    // Episode accumulator for episodic memory
+    common::Behaviour             episodeBehaviour{common::Behaviour::Idle};
+    common::HostContext           episodeContext{common::HostContext::Unknown};
+    float                         episodeStartEnergy{0.85f};
+    float                         episodeStartIntegrity{1.0f};
+    float                         episodeDuration{0.0f};
+    float                         episodeKineticSum{0.0f};
+    float                         episodePeakThreat{0.0f};
+    uint32_t                      episodeSamples{0};
 
-    // Threading (declared after non-trivial members so they're initialised last)
-    bool             syntheticMode{false};
-    SnapshotCallback onSnapshot;
-    std::atomic<bool> running{false};
-    std::thread      thread;
+    uint64_t                      sequence{0};
+    float                         simTimeSeconds{0.0f};
+    float                         overdriveHeat{0.0f};
+
+    uint32_t                      tickCount{0};
+    float                         tickAccumSeconds{0.0f};
+    float                         measuredSimHz{0.0f};
+
+    static constexpr float        kPeriodicCheckpointIntervalSeconds{60.0f};
+    float                         periodicCheckpointAccumSeconds{0.0f};
+
+    bool                          syntheticMode{false};
+    std::optional<common::BodyArchetype> initialArchetype;
+    std::atomic<int>              pendingArchetype{-1};
+    SnapshotCallback              onSnapshot;
+
+    std::atomic<bool>             running{false};
+    std::mutex                    sleepMtx;
+    std::condition_variable       sleepCv;
+    std::thread                   thread;
 
     Impl(SnapshotCallback cb,
          std::shared_ptr<sensory::SensoryProvider> prov,
          bool synthetic,
          const std::string& dbPath,
-         std::optional<common::QualityTier> fixedTier)
-        : memoryManager(dbPath)
+         std::optional<common::QualityTier> fixedTier,
+         std::optional<common::BodyArchetype> initArch)
+        : persistence(dbPath)
         , syntheticMode(synthetic)
+        , initialArchetype(initArch)
         , onSnapshot(std::move(cb))
     {
         if (prov) {
             provider = std::move(prov);
         } else {
-            provider = std::make_shared<sensory::SyntheticProvider>("ramp-up");
+            provider = std::make_shared<sensory::SyntheticProvider>("gaming-surge");
         }
-        sensorWorker = std::make_unique<sensory::SensorWorker>(provider, 1000);
-
-        // Apply fixed-tier mode (TASK-4.2) — pins Metabolism to constant budget
+        sensorWorker = std::make_unique<sensory::SensorWorker>(provider, 1000, 5000);
         if (fixedTier.has_value()) {
             metabolism.setFixedTier(fixedTier);
         }
     }
 
-    // ---- Persistence helpers ----
-
-    void saveCheckpoint(memory::SaveTrigger trigger) {
-        memoryManager.saveCheckpoint(state, trigger);
+    void resetEpisodeAccumulator(common::Behaviour b, common::HostContext ctx) noexcept {
+        episodeBehaviour      = b;
+        episodeContext        = ctx;
+        episodeStartEnergy    = state.physiology.energy_reserve;
+        episodeStartIntegrity = state.physiology.integrity;
+        episodeDuration       = 0.0f;
+        episodeKineticSum     = 0.0f;
+        episodePeakThreat     = 0.0f;
+        episodeSamples        = 0;
     }
 
-    void loadCheckpoint() {
-        auto result = memoryManager.loadCheckpoint();
-        if (result.found) {
-            state = result.state;
+    void enqueueSave(memory::SaveTrigger trigger,
+                     std::optional<common::EpisodeSummary> ep = std::nullopt,
+                     std::optional<common::LineageArchiveRecord> rb = std::nullopt) {
+        PersistTask t;
+        t.state        = state;
+        t.trigger      = trigger;
+        t.contextTable = contextTable;
+        t.episode      = ep;
+        t.rebirth      = rb;
+        persistence.enqueue(std::move(t));
+    }
+
+    void publishSnapshot(const common::HostObservation& obs,
+                         const common::EcologicalSignals& eco,
+                         const common::ComputeBudget& budget) {
+        auto snap = std::make_shared<common::OrganismSnapshot>();
+        snap->sequence         = ++sequence;
+        snap->observation      = obs;
+        snap->ecology          = eco;
+        snap->state            = state;
+        snap->morph_params     = latestMorphParams;
+        snap->budget           = budget;
+        snap->sim_time_seconds = simTimeSeconds;
+        snap->measured_sim_hz  = measuredSimHz;
+        snap->telemetry_source = syntheticMode ? common::TelemetrySource::Synthetic : common::TelemetrySource::Real;
+        snap->dormant          = (state.current_behaviour == common::Behaviour::Dormant);
+        snap->stealth          = (budget.render_mode == common::RenderMode::Stealth);
+
+        const uint32_t cnt = std::min<uint32_t>(
+            particles.activeCount(),
+            common::ComputeBudget::HARD_MAX_PARTICLES);
+        snap->active_particles = cnt;
+        const auto* raw = particles.data();
+        for (uint32_t i = 0; i < cnt; ++i) {
+            snap->particles[i] = common::RenderParticle{
+                raw[i].x, raw[i].y, raw[i].life, raw[i].size, raw[i].kind
+            };
         }
-        // Not found → default-initialised state (new organism)
+
+        if (onSnapshot) {
+            onSnapshot(std::shared_ptr<const common::OrganismSnapshot>(std::move(snap)));
+        }
     }
 
-    // ---- Tick sleep driven by budget ----
-    static void sleepForBudget(const common::ComputeBudget& budget) {
-        float hz = static_cast<float>(
-            std::clamp(budget.target_sim_hz,
-                       common::ComputeBudget::HARD_MIN_SIM_HZ,
-                       common::ComputeBudget::HARD_MAX_SIM_HZ));
-        auto ms = static_cast<int>(1000.0f / hz);
-        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    void sleepInterruptibleMs(int ms) {
+        std::unique_lock<std::mutex> lk(sleepMtx);
+        sleepCv.wait_for(lk, std::chrono::milliseconds(std::max(1, ms)), [this] {
+            return !running.load(std::memory_order_relaxed);
+        });
     }
 
-    // ---- Dormancy heartbeat ----
-    // Returns true when the organism should wake (pressure recovered enough).
     bool dormancyHeartbeat() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5000)); // 0.2 Hz
+        sensorWorker->setSampleIntervalMs(5000);
+        sleepInterruptibleMs(5000);
+        if (!running.load(std::memory_order_relaxed)) return false;
 
-        common::HostObservation obs = sensorWorker->latest();
-        brain::PressureResult pressure = pressureEstimator.update(obs, 5.0f);
+        const float dt = 5.0f;
+        const auto obs = sensorWorker->latest();
+        latestEcology = classifier.classify(obs, contextTable, dt);
 
-        const auto& cfg = behaviourFSM.config();
-        bool pressureOk = pressure.has_smoothed_value
-            && pressure.smoothed_pressure < cfg.pressure_stress_exit;
-        bool healthOk  = state.health  >= cfg.health_dormant_exit;
-        bool energyOk  = state.energy  >= cfg.energy_dormant_exit;
+        common::ComputeBudget dormantBudget = metabolism.calculate(obs, latestEcology, state, dt);
+        state = biology.step(state, latestEcology, dormantBudget, dt, obs.is_user_active);
+        state.dwell_time_seconds = std::min(state.dwell_time_seconds + dt, 315360000.0f);
 
-        return pressureOk && healthOk && energyOk;
+        // Stage 2 Cellular Rebirth check after prolonged fatal zero-integrity collapse
+        std::optional<common::LineageArchiveRecord> rebirthArchive;
+        if (evolution.evaluateRebirth(state, contextTable, steadyEpochSeconds(), dt, rebirthArchive)) {
+            latestMorphParams = biology::BiologyEngine::deriveMorphologyParams(state, latestEcology, 0.0f, dt);
+            overdriveHeat = latestMorphParams.overdrive_heat;
+            enqueueSave(memory::SaveTrigger::CellularRebirth, std::nullopt, rebirthArchive);
+            return true; // Wake immediately as Generation N+1
+        }
+
+        const auto decision = arbiter.evaluate(state, latestEcology, obs, contextTable, activeEmergencies);
+        activeEmergencies.thermal_throttling  &= !decision.cleared_emergencies.thermal_throttling;
+        activeEmergencies.critical_battery    &= !decision.cleared_emergencies.critical_battery;
+        activeEmergencies.biological_collapse &= !decision.cleared_emergencies.biological_collapse;
+        activeEmergencies.thermal_throttling  |= decision.detected_emergencies.thermal_throttling;
+        activeEmergencies.critical_battery    |= decision.detected_emergencies.critical_battery;
+        activeEmergencies.biological_collapse |= decision.detected_emergencies.biological_collapse;
+
+        latestMorphParams = biology::BiologyEngine::deriveMorphologyParams(state, latestEcology, overdriveHeat, dt);
+        overdriveHeat = latestMorphParams.overdrive_heat;
+        measuredSimHz = 0.2f;
+        publishSnapshot(obs, latestEcology, dormantBudget);
+
+        return decision.behaviour != common::Behaviour::Dormant;
     }
 
-    // ---- Main loop ----
     void run() {
         RuntimeScheduler scheduler;
         scheduler.reset();
 
-        sensorWorker->start();
-        loadCheckpoint(); // restore identity before first tick (REQ-MEMORY-01)
+        // Load identity & memory before first tick
+        {
+            const auto loaded = persistence.loadSync();
+            if (loaded.found) {
+                state        = loaded.state;
+                contextTable = loaded.contextTable;
+            } else if (initialArchetype.has_value()) {
+                state.archetype = *initialArchetype;
+            }
+        }
 
+        persistence.start();
+        sensorWorker->start();
+
+        resetEpisodeAccumulator(state.current_behaviour, common::HostContext::Unknown);
         common::Behaviour prevBehaviour = state.current_behaviour;
 
         while (running.load(std::memory_order_relaxed)) {
+            // Apply pending user archetype change cleanly on sim thread
+            const int reqArch = pendingArchetype.exchange(-1, std::memory_order_relaxed);
+            if (reqArch >= 0 && reqArch <= 2) {
+                state.archetype = static_cast<common::BodyArchetype>(reqArch);
+            }
 
-            // === DORMANCY: park the loop, heartbeat until recovery ===
+            // === STAGE 1 DORMANCY LOOP (0.2 Hz heartbeat) ===
             if (state.current_behaviour == common::Behaviour::Dormant) {
-                saveCheckpoint(memory::SaveTrigger::DormancyEntry);
+                particles.trimToLimit(0);
+                common::ComputeBudget frozen{};
+                frozen.tier = common::QualityTier::Tier0_Dormant;
+                frozen.render_mode = common::RenderMode::DormantFrozen;
+                frozen.target_sim_hz = 1;
+                frozen.target_render_hz = 0;
+                frozen.max_particles = 0;
+                latestMorphParams = biology::BiologyEngine::deriveMorphologyParams(state, latestEcology, overdriveHeat, 0.1f);
+                overdriveHeat = latestMorphParams.overdrive_heat;
+                publishSnapshot(sensorWorker->latest(), latestEcology, frozen);
+                enqueueSave(memory::SaveTrigger::DormancyEntry);
 
-                bool awake = false;
-                while (running.load(std::memory_order_relaxed) && !awake) {
-                    awake = dormancyHeartbeat();
+                bool woke = false;
+                while (running.load(std::memory_order_relaxed) && !woke) {
+                    woke = dormancyHeartbeat();
                 }
                 if (!running.load(std::memory_order_relaxed)) break;
 
-                // Wake: reset state, reschedule, save
-                state.current_behaviour  = common::Behaviour::Idle;
-                state.dwell_time_seconds = 0.0f;
+                if (state.current_behaviour == common::Behaviour::Dormant) {
+                    state.current_behaviour = common::Behaviour::Recovering;
+                    state.dwell_time_seconds = 0.0f;
+                }
+                sensorWorker->setSampleIntervalMs(1000);
                 scheduler.reset();
-                saveCheckpoint(memory::SaveTrigger::DormancyExit);
-                prevBehaviour = common::Behaviour::Idle;
+                resetEpisodeAccumulator(state.current_behaviour, latestEcology.active_context);
+                prevBehaviour = state.current_behaviour;
+                enqueueSave(memory::SaveTrigger::DormancyExit);
                 continue;
             }
 
-            // === NORMAL TICK ===
+            // === NORMAL SIMULATION TICK ===
             const float dt = scheduler.simulationTick();
 
-            // 1. Host observation
-            common::HostObservation obs = sensorWorker->latest();
+            // 1. Perception
+            const auto obs = sensorWorker->latest();
+            latestEcology = classifier.classify(obs, contextTable, dt);
+            evolution.updateContextBaseline(contextTable, obs, dt);
 
-            // 2. Pressure
-            brain::PressureResult pressure = pressureEstimator.update(obs, dt);
+            // 2. Behaviour Arbiter
+            const auto decision = arbiter.evaluate(
+                state, latestEcology, obs, contextTable, activeEmergencies);
 
-            // 3. Behaviour FSM (pure — does not mutate state)
-            brain::BehaviourDecision decision = behaviourFSM.evaluate(
-                state, pressure, obs, activeEmergencies
-            );
-
-            // 4. Apply transition
+            std::optional<common::EpisodeSummary> completedEpisode;
             if (decision.transition_occurred) {
+                if (isSignificantEpisodeBehaviour(episodeBehaviour) && episodeDuration >= 1.5f) {
+                    const float avgKin = episodeSamples > 0
+                        ? (episodeKineticSum / static_cast<float>(episodeSamples)) : 0.0f;
+                    completedEpisode = evolution.finalizeEpisode(
+                        contextTable,
+                        episodeContext,
+                        episodeBehaviour,
+                        steadyEpochSeconds(),
+                        episodeDuration,
+                        avgKin,
+                        episodePeakThreat,
+                        state.physiology.energy_reserve - episodeStartEnergy,
+                        state.physiology.integrity - episodeStartIntegrity);
+                }
                 state.current_behaviour  = decision.behaviour;
                 state.dwell_time_seconds = 0.0f;
+                resetEpisodeAccumulator(state.current_behaviour, latestEcology.active_context);
             }
 
-            // Emergency deltas (clear-then-assert per BehaviourFSM invariant 3)
-            activeEmergencies.thermal_throttling &= !decision.cleared_emergencies.thermal_throttling;
-            activeEmergencies.critical_battery   &= !decision.cleared_emergencies.critical_battery;
+            // Emergency delta update (clear-then-assert)
+            activeEmergencies.thermal_throttling  &= !decision.cleared_emergencies.thermal_throttling;
+            activeEmergencies.critical_battery    &= !decision.cleared_emergencies.critical_battery;
             activeEmergencies.biological_collapse &= !decision.cleared_emergencies.biological_collapse;
-            activeEmergencies.thermal_throttling |= decision.detected_emergencies.thermal_throttling;
-            activeEmergencies.critical_battery   |= decision.detected_emergencies.critical_battery;
+            activeEmergencies.thermal_throttling  |= decision.detected_emergencies.thermal_throttling;
+            activeEmergencies.critical_battery    |= decision.detected_emergencies.critical_battery;
             activeEmergencies.biological_collapse |= decision.detected_emergencies.biological_collapse;
 
-            // 5. Advance dwell time (coordinator owns this)
-            constexpr float kMaxDwell = 315360000.0f; // ~10 years
-            state.dwell_time_seconds = std::min(state.dwell_time_seconds + dt, kMaxDwell);
+            state.dwell_time_seconds = std::min(state.dwell_time_seconds + dt, 315360000.0f);
 
-            // 6. Homeostasis drives
-            state = homeostasis.update(state, pressure, dt, obs.is_user_active);
+            // 3. Budget + Biology + Trait Consolidation
+            const common::ComputeBudget budget = metabolism.calculate(obs, latestEcology, state, dt);
+            state = biology.step(state, latestEcology, budget, dt, obs.is_user_active);
+            evolution.consolidateTraits(state, latestEcology, obs, dt);
+            latestMorphParams = biology::BiologyEngine::deriveMorphologyParams(
+                state, latestEcology, overdriveHeat, dt);
+            overdriveHeat = latestMorphParams.overdrive_heat;
 
-            // 7. Budget (pressure → behaviour → budget chain complete)
-            common::ComputeBudget budget = metabolism.calculate(
-                obs, state, pressure.smoothed_pressure, dt
-            );
+            // Adaptive sensor interval: slow down polling during Stealth
+            sensorWorker->setSampleIntervalMs(
+                budget.render_mode == common::RenderMode::Stealth ? 2000 : 1000);
 
-            // 8. Particles
-            particles.update(budget, dt);
+            // Accumulate current episode telemetry
+            episodeDuration   += dt;
+            episodeKineticSum += latestEcology.kinetic_intensity;
+            episodePeakThreat  = std::max(episodePeakThreat, latestEcology.threat_pressure);
+            ++episodeSamples;
 
-            // 9. Tick-rate measurement
+            // 4. Body Particle Kinematics
+            particles.updateEcological(budget, state.current_behaviour, state.physiology.arousal, dt);
+
+            // 5. Measured Hz
             simTimeSeconds += dt;
-            tickCount++;
+            ++tickCount;
             tickAccumSeconds += dt;
             if (tickAccumSeconds >= 1.0f) {
-                measuredSimHz  = static_cast<float>(tickCount) / tickAccumSeconds;
-                tickCount      = 0;
+                measuredSimHz    = static_cast<float>(tickCount) / tickAccumSeconds;
+                tickCount        = 0;
                 tickAccumSeconds = 0.0f;
             }
 
-            // 10. Checkpoint on behaviour transition (REQ-MEMORY-02)
+            // 6. Async Persistence
             if (state.current_behaviour != prevBehaviour) {
-                saveCheckpoint(memory::SaveTrigger::BehaviourTransition);
+                enqueueSave(memory::SaveTrigger::BehaviourTransition, completedEpisode);
                 prevBehaviour = state.current_behaviour;
+            } else {
+                periodicCheckpointAccumSeconds += dt;
+                if (periodicCheckpointAccumSeconds >= kPeriodicCheckpointIntervalSeconds) {
+                    enqueueSave(memory::SaveTrigger::Periodic);
+                    periodicCheckpointAccumSeconds = 0.0f;
+                }
             }
 
-            // 10b. Periodic checkpoint — guards against loss between transitions
-            periodicCheckpointAccumSeconds += dt;
-            if (periodicCheckpointAccumSeconds >= kPeriodicCheckpointIntervalSeconds) {
-                saveCheckpoint(memory::SaveTrigger::Periodic);
-                periodicCheckpointAccumSeconds = 0.0f;
-            }
+            // 7. Publish Immutable Snapshot
+            publishSnapshot(obs, latestEcology, budget);
 
-            // 11. Publish immutable snapshot
-            auto snap = std::make_shared<common::OrganismSnapshot>();
-            snap->observation            = obs;
-            snap->state                  = state;
-            snap->budget                 = budget;
-            snap->environmental_pressure = pressure.smoothed_pressure;
-            snap->sim_time_seconds       = simTimeSeconds;
-            snap->active_particles       = particles.activeCount();
-            snap->measured_sim_hz        = measuredSimHz;
-            snap->telemetry_source       = syntheticMode
-                ? common::TelemetrySource::Synthetic
-                : common::TelemetrySource::Real;
-            snap->dormant                = (state.current_behaviour == common::Behaviour::Dormant);
-
-            if (onSnapshot) {
-                onSnapshot(std::shared_ptr<const common::OrganismSnapshot>(std::move(snap)));
-            }
-
-            // 12. Sleep driven by budget
-            sleepForBudget(budget);
+            // 8. Sleep according to budget
+            const uint32_t hz = std::clamp(
+                budget.target_sim_hz,
+                common::ComputeBudget::HARD_MIN_SIM_HZ,
+                common::ComputeBudget::HARD_MAX_SIM_HZ);
+            sleepInterruptibleMs(static_cast<int>(1000.0f / static_cast<float>(hz)));
         }
 
-        // Clean shutdown: save final checkpoint (REQ-MEMORY-02)
-        saveCheckpoint(memory::SaveTrigger::CleanShutdown);
+        enqueueSave(memory::SaveTrigger::CleanShutdown);
+        persistence.stopAndFlush();
         sensorWorker->stop();
     }
 };
-
-// ---- Public interface ----
 
 SimulationThread::SimulationThread(
     SnapshotCallback onSnapshot,
     std::shared_ptr<sensory::SensoryProvider> provider,
     bool syntheticMode,
     const std::string& dbPath,
-    std::optional<common::QualityTier> fixedTier
-)
+    std::optional<common::QualityTier> fixedTier,
+    std::optional<common::BodyArchetype> initialArchetype)
     : impl_(std::make_unique<Impl>(
         std::move(onSnapshot),
         std::move(provider),
         syntheticMode,
         dbPath,
-        fixedTier))
+        fixedTier,
+        initialArchetype))
 {}
 
 SimulationThread::~SimulationThread() { stop(); }
 
 void SimulationThread::start() {
-    if (impl_->running.load()) return;
-    impl_->running.store(true, std::memory_order_relaxed);
+    if (impl_->running.exchange(true, std::memory_order_relaxed)) return;
     impl_->thread = std::thread([this] { impl_->run(); });
 }
 
 void SimulationThread::stop() {
-    if (!impl_->running.load()) return;
-    impl_->running.store(false, std::memory_order_relaxed);
+    if (!impl_->running.exchange(false, std::memory_order_relaxed)) {
+        if (impl_->thread.joinable()) impl_->thread.join();
+        return;
+    }
+    impl_->sleepCv.notify_all();
     if (impl_->thread.joinable()) {
         impl_->thread.join();
     }
+}
+
+void SimulationThread::requestArchetype(common::BodyArchetype archetype) noexcept {
+    impl_->pendingArchetype.store(static_cast<int>(archetype), std::memory_order_relaxed);
 }
 
 bool SimulationThread::isRunning() const noexcept {

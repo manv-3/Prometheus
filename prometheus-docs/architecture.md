@@ -1,168 +1,215 @@
-# Architecture
+# Architecture (v2 — Seven-Engine Ecological Organism)
 
-> Status: **MVP implemented** (with Phase 5 view-layer locomotion/animation). Some items below represent early target structure alongside implemented modules (`include/prometheus/common/`, `src/`).
+> **Status:** **v2 Ecological Organism Implemented (`kContractVersion = 3`, SQLite Schema v2).**  
+> Formal process-level benchmark comparisons (`scripts/benchmark.ps1`) remain `TBD` until archived on a documented machine.
 
-## 1. Overview
+---
 
-PROMETHEUS is one desktop application with internal modules, not a distributed system. Five organism subsystems are coordinated by a runtime; Qt/QML only presents state.
+## 1. Overview: Seven Independent Engines
+
+PROMETHEUS separates artificial-life simulation from desktop presentation through seven decoupled engines orchestrated by a deterministic runtime:
 
 ```mermaid
 flowchart LR
-    H[Windows host] --> S[Sensory System]
-    SYN[Synthetic telemetry] --> S
-    S -->|HostObservation| B[Brain]
-    B -->|OrganismState| M[Metabolism]
-    M -->|ComputeBudget| BO[Body]
-    BO --> R[Runtime Coordinator]
-    B --> R
-    M --> R
-    R -->|immutable OrganismSnapshot| UI[Qt/QML UI]
-    R <--> MEM[(Memory / SQLite)]
+    HOST[Windows Host Telemetry] --> PERC[1. Perception Engine\nsensory/ + platform/windows/]
+    SYN[Synthetic Telemetry] --> PERC
+    PERC -->|HostObservation| CLASS[Ecological Classifier]
+    CLASS -->|EcologicalSignals| BIO[2. Biology Engine\nbiology/ Physiology + Morphology]
+    BIO -->|OrganismState| BEH[3. Behaviour Engine\nbrain/ Shield + Utility Arbiter]
+    EVO[4. Evolution & Memory Cache\nmemory/ Expectancy + Traits] <--> BEH
+    EVO <--> BIO
+    BEH -->|Behaviour + Intent| RES[5. Resource Management Engine\nmetabolism/ + Self-Cost Guard]
+    BIO --> RES
+    HOST -->|Fullscreen + GPU Load| RES
+    RES -->|ComputeBudget + RenderMode| BODY[6a. Embodiment Kinematics\nbody/ Rig + ParticlePool]
+    BODY --> COORD[Runtime Coordinator\ncore/ SimulationThread]
+    COORD -->|Immutable OrganismSnapshot| UI[6b. Qt 6 Scene Graph UI\nui/ QSGGeometryNode]
+    COORD <-->|Async WAL Queue| DB[(7. Persistence Engine\nSQLite Schema v2)]
 ```
 
-Separation of concerns: **Sensors report facts → Brain selects behaviour → Metabolism assigns budgets → Body executes within them.**
+**Core Invariant:** **Perception observes facts → Biology integrates physiology & growth → Behaviour arbitrates drives → Resource Management caps compute & render stealth → Embodiment obeys budget.**
 
-## 2. Subsystem responsibilities
+---
 
-| Subsystem | Responsibilities | Must not own |
+## 2. Engine Responsibilities & Dependency Boundaries
+
+| Engine | Module Path | Responsibilities | Strictly Forbidden |
+|---|---|---|---|
+| **1. Perception** | `sensory/`, `platform/windows/` | Poll CPU, own-process CPU/RSS, RAM commit/page faults, GPU PDH 3D/VRAM, battery, thermal, input idle/cadence, fullscreen occlusion; stamp `steady_clock` + `valid` flags | Biological decisions, rendering, DB writes |
+| **2. Biology** | `biology/` *(evolved from `brain/HomeostasisEngine`)* | Pure C++20 deterministic integration of `PhysiologyState`, slow `MorphologyState`, and derived ecological signals | Win32 APIs, Qt headers, heap allocation in hot loop |
+| **3. Behaviour** | `brain/` *(evolved from `BehaviourFSM`)* | Layer 1 Hard Survival Shield + Layer 2 Utility Arbiter with hysteresis, dwell locks, and `MemoryExpectancy` bias | Polling OS handles, overriding `HardLimits` |
+| **4. Evolution & Memory** | `memory/` | Online EWMA `ContextExpectancy`, `ContextBaselines` habituation, bounded `TraitProfile` adaptation, Two-Stage `CellularRebirth` lineage rules | Real-time render/frame coupling |
+| **5. Resource Management** | `metabolism/` | Map `(Behaviour, Physiology, HostContention, FullscreenState, SelfCost)` → `ComputeBudget` & `RenderMode`; enforce asymmetric pacing & `HardLimits` | Visual styling, bypassing `HardLimits` |
+| **6. Embodiment** | `body/` + `ui/` + `resources/qml/` | C++ `MorphologyRig` & `ParticleSystem` kinematics (`body/`); `OrganismViewModel` + batched `QSGGeometryNode` procedural rendering (`ui/`) | Reading Win32 telemetry directly, mutating simulation state |
+| **7. Persistence** | `memory/` (async SQLite worker) | Atomic transactional WAL checkpoints, schema v1→v2 migration, 256-row `episodes` ring buffer, `lineage_archive` | Blocking GUI or Simulation thread hot loop |
+
+**Compile-Time Dependency Direction:**
+`app / ui → core → {sensory, biology, brain, metabolism, body, memory}`.
+`biology/`, `brain/`, `metabolism/`, and `body/` depend **only** on C++20 STL + `include/prometheus/common/`.
+
+---
+
+## 3. Execution Loop & Threading Model
+
+### Three Isolated Execution Domains
+
+| Thread | Owns | Timing / Budget Rule |
 |---|---|---|
-| Sensory | Collect/normalize host observations; validity and timestamps | Decisions, rendering |
-| Brain | Update internal state; estimate pressure; choose behaviour/state | Windows handles, hardware polling |
-| Metabolism | Compute budgets; pick quality tier; enforce hard limits and pacing | Visual design, persistence policy |
-| Memory | Load/save identity, traits, events, checkpoints | Real-time simulation decisions |
-| Body | Bounded simulation: movement, particles, morphology | Telemetry, DB access |
-| Runtime coordinator | Lifecycle, scheduling, update order, snapshot publication | Biology rules, platform sensing |
-| Qt/QML UI | Render snapshots, handle interaction | Mutable engine state |
+| **Sensor Worker** | `RealSensorProvider` / `SyntheticProvider` | Adaptive interval (`0.5 s` active → `5.0 s` dormant/stealth); mutex-guarded latest `HostObservation` |
+| **Simulation Thread** | Perception Classifier, Biology, Behaviour, Evolution Cache, Resource Management, Body Kinematics | Budget-paced `1–30 Hz` (`target_sim_hz`), dropping to `2–5 Hz` during `RenderMode::Stealth`, and parking at `0.2 Hz` heartbeat during `Dormant` |
+| **Persistence Worker** | SQLite WAL connection (`MemoryManager`) | Bounded single-slot/ring queue flushed asynchronously on transitions, `CellularRebirth`, periodic `60 s` checkpoint, and clean shutdown |
+| **Qt GUI / Render Thread** | `OrganismViewModel`, QML Shell, `QSGGeometryNode` | Receives `std::shared_ptr<const OrganismSnapshot>` via `Qt::QueuedConnection`; renders strictly inside `budget.target_render_hz`; halts `FrameAnimation` completely in `Dormant` or `Stealth` |
 
-## 3. The decision loop
-
-Runs about once per second (initial value; tuned by profiling).
-
+### Per-Tick Deterministic Update Order
+```text
+1. obs      = sensorWorker.latest()                              // steady_clock + validity flags
+2. ctx      = perceptionClassifier.classify(obs, baselines)      // threat, kinetic, nutrient, novelty
+3. physNext = biologyEngine.step(phys, morph, traits, budget, ctx, dt)
+4. decision = behaviourArbiter.evaluate(physNext, morph, ctx, expectancy, activeEmergencies)
+5. budget   = resourceManager.calculate(obs, physNext, decision, selfMetrics, dt) // clamps HardLimits
+6. if (decision.episodeCompleted) evolutionEngine.recordEpisodeAndUpdateTraits(...)
+7. if (cellularRebirthTriggered)  evolutionEngine.executeRebirth(state, traits, archive)
+8. bodyRig.step(budget, physNext, morph, decision, dt)           // skips heavy particles in Stealth/Dormant
+9. publishImmutableSnapshot() + enqueuePersistenceIfTriggered()
 ```
-each decision interval:
-    observation   = latest_valid_host_observation()          # stale → conservative fallback
-    organism      = brain.update(observation, previous, dt)  # includes smoothed pressure
-    proposed      = metabolism.calculate(observation, organism)
-    safe          = enforce_hard_limits(proposed)
-    if severe_pressure:  reduce_work_immediately(safe)       # degrade fast
-    else:                restore_quality_gradually(safe)     # recover slowly
-    body.update_within(safe)
-    publish_immutable_snapshot()
-    persist_if_required()
-```
 
-The Body simulation ticks on its own clock (about 10–30 Hz while active) using the **current** budget. The renderer draws the latest snapshot at its own capped rate (about 15–30 FPS while active). A rendered frame never forces a Brain or simulation update.
+---
 
-## 4. Clocks and initial rates
+## 4. Compute Budget, Self-Overhead Guard & Adaptive Fullscreen Stealth
 
-| Operation | Initial interval | Notes |
-|---|---|---|
-| CPU / RAM telemetry | ~1 s | CPU needs an interval between samples |
-| GPU telemetry | ~2–5 s | Optional, NVML only |
-| Brain / decision | ~1 s | |
-| Simulation update | ~10–30 Hz active | Budget-controlled |
-| Rendering | ~15–30 FPS active | Budget-controlled; event-driven when dormant |
-| Persistence | On significant transitions + periodic checkpoint | Never per frame/sample |
+### 4.1 Quality Tiers & Render Modes
 
-These are starting parameters, **not validated requirements**.
+| `QualityTier` | `RenderMode` | `target_sim_hz` | `target_render_hz` | `max_particles` | Rig LOD |
+|---|---|---|---|---|---|
+| `Tier0_Dormant` | `DormantFrozen` | `0.2 Hz` (parked) | `0 Hz` (event-only) | `0` | Collapsed static cocoon |
+| `Tier1_Critical` | `Reduced` / `Stealth` | `2–5 Hz` | `0–5 Hz` | `0–15` | Minimal polygon / hidden |
+| `Tier2_Constrained` | `Reduced` / `CornerBadge` | `10–12 Hz` | `8–12 Hz` | `30–60` | Low-tessellation rig, no glow |
+| `Tier3_Nominal` | `Full` | `20 Hz` | `20 Hz` | `150` | Full procedural rig + batched particles |
+| `Tier4_Optimal` | `Full` | `30 Hz` | `30 Hz` | `300` | Full rig, vascular pulse, full particles |
 
-## 5. Threading model *(proposed)*
+*(All numeric values above are initial, untuned starting points.)*
 
-| Thread | Owns | Notes |
-|---|---|---|
-| GUI thread | Qt objects, QML scene, ViewModel | Never blocks on telemetry, DB or simulation |
-| Sensor worker | Sampling | One worker; mutex-protected latest-observation snapshot is sufficient for the MVP |
-| Simulation thread | Brain, Metabolism, Body, Coordinator tick | Builds the immutable snapshot |
-| Persistence worker | SQLite | Receives checkpoint requests via a bounded queue |
+### 4.2 Adaptive Fullscreen Stealth (Resolving the Rage Mode Paradox)
+When `HostObservation` detects a fullscreen application (`SHQueryUserNotificationState` == `QUNS_RUNNING_D3D_FULL_SCREEN` / `QUNS_BUSY`):
+- **Case A — High Contention (`gpu_3d_load >= 0.85` or `gpu_vram_pressure >= 0.85` or exclusive fullscreen):**
+  `ResourceManager` immediately enforces `RenderMode::Stealth`.
+  - The QML window suspends scene graph rendering, sets `target_render_hz = 0`, zeroes particle emission, and hides or yields compositor surface so **GPU overhead drops to ~0%**.
+  - The **C++ Biology Engine continues running at 2–5 Hz**, experiencing `Overdrive`, draining `stamina`, accumulating `fatigue`, recording episodic memory, and growing slow `hypertrophy`.
+  - On Alt-Tab or game exit, rendering resumes immediately, revealing the organism's muscular post-battle form and active cooldown.
+- **Case B — Low/Moderate Load Fullscreen (`gpu_3d_load < 0.85` and spare VRAM headroom):**
+  `ResourceManager` selects `RenderMode::CornerBadge` (a small, non-intrusive, low-Hz corner silhouette with zero particles, subject to user preference).
 
-- Snapshot publication: simulation thread creates a `std::shared_ptr<const OrganismSnapshot>`; the GUI thread receives it via a queued signal or atomic swap. Lock-free queues only if profiling shows contention.
-- Use `steady_clock` for all intervals; stamp observations so staleness can be detected.
-- Simpler alternative for the first iteration: run the simulation tick on a worker `QTimer`/thread and add the persistence worker later. Decide in Phase 0.
+### 4.3 Self-Overhead Feedback Guard
+PROMETHEUS measures its **own** process CPU% (`GetProcessTimes`) and Private Working Set (`GetProcessMemoryInfo`):
+- If own CPU exceeds `kSelfCpuSoftCapPct` (e.g., `1.5%`, *initial, untuned*) or own RAM exceeds `kSelfMemorySoftCapMB` (e.g., `64 MB`), `PerceptionClassifier` injects an **internal self-overload penalty** into `threat_pressure`, and `ResourceManager` immediately caps `QualityTier` downward. The organism literally protects the host from itself.
 
-## 6. Data contracts
+---
 
-Modules exchange small, explicit structs, never Win32 handles or mutable globals. See [interfaces.md](interfaces.md) for definitions, versioning and change control.
+## 5. Two-Stage Dormancy & Cellular Rebirth Lifecycle
 
-## 7. Compute budget and quality tiers
+1. **Stage 1 — Reversible Dormancy (`Behaviour::Dormant`):**
+   - Triggered immediately by biological collapse (`integrity <= 0.15` or `energy_reserve <= 0.05`), thermal throttling, or critical battery.
+   - Saves checkpoint first, halts normal simulation/particles/timers, parks `SimulationThread` on a condition variable waking at `0.2 Hz` to sample host recovery.
+2. **Stage 2 — Cellular Rebirth (`Generation N + 1`):**
+   - Triggered **only** if `integrity` remains pinned at `0.0` in unrecovered collapse for `kFatalCollapseDwellSeconds` (long-duration cumulative neglect, never brief stress spikes).
+   - Persistence atomically writes the dying parent record to `lineage_archive`, increments `generation`, mutates/inherits `TraitProfile` + attenuated `ContextExpectancy`, resets `PhysiologyState` to juvenile defaults, and emits a clean rebirth event.
 
-`Metabolism` is the key link between artificial-life mechanics and systems engineering. The Body **obeys** the budget; it never decides how much work to do.
+---
 
-| Tier | Name | Particles (illustrative) | Render | Behaviour |
-|---|---|---|---|---|
-| 0 | Dormant | 0–5 | 0–1 FPS / event-driven | Essential state only |
-| 1 | Survival | 5–20 | 3–5 FPS | Minimal movement |
-| 2 | Reduced | 20–60 | 8–12 FPS | Basic morphology |
-| 3 | Normal | 60–150 | 15–20 FPS | Full basic simulation |
-| 4 | Thriving | 150–300 | 24–30 FPS | Advanced visual behaviour |
+## 6. Persistence Architecture: SQLite Schema v2
 
-All values are **untuned starting points**; tune against real measurements.
-
-**Hard limits** (max particles, max update work, bounded queues, bounded memory, minimum safe scheduling interval) are enforced after any proposal and cannot be overridden by the Brain or any learned model.
-
-**Asymmetry:** degrade immediately under severe pressure; restore one tier at a time with dwell times when conditions improve.
-
-## 8. Dormancy
-
-Dormancy is **not** hiding the window. Entering dormancy means:
-
-- stop normal simulation updates;
-- stop or event-drive rendering;
-- reduce monitoring frequency where safe;
-- save a checkpoint first;
-- keep only the minimum lifecycle work needed to detect recovery or user intervention.
-
-Wake when host conditions recover (with hysteresis) or the user explicitly resumes. Dormancy must be instrumented so tests and the benchmark can prove normal updates stopped. *(Proposed: the simulation thread parks on a condition variable with a timeout; the sensor worker slows to a low-frequency heartbeat.)*
-
-## 9. Memory and persistence
-
-| Layer | Contents | Storage |
-|---|---|---|
-| Working | Current variables, behaviour, recent observations | RAM (bounded) |
-| Episodic | Significant events (sustained pressure, dormancy, recovery) | SQLite `events` |
-| Long-term | Identity, generation, traits, adaptation, lifetime | SQLite `organism`, `traits` |
-
-Policy:
-
-- Load last valid checkpoint **before** simulation begins.
-- Save before dormancy, on meaningful transitions, periodically, and on clean shutdown.
-- Transactions + atomic checkpoint replace; versioned schema; recovery path for corrupt/incomplete state.
-- DB work never on the render path. Store events and checkpoints, not every frame or sample.
-
-Illustrative schema (versioned, to be finalized by Dev A):
+All writes run on the Persistence Worker inside `BEGIN IMMEDIATE ... COMMIT` transactions using SQLite WAL mode (`PRAGMA journal_mode=WAL;`), with automatic migration from Schema v1 (`checkpoints`, `events`, `organism`, `schema_version`) and conservative fallback on corruption.
 
 ```sql
-CREATE TABLE schema_version (version INTEGER NOT NULL);
-CREATE TABLE organism (
-  id INTEGER PRIMARY KEY, generation INTEGER, age_seconds REAL,
-  energy REAL, health REAL, stress REAL, curiosity REAL, adaptation REAL
+-- Schema v2 Target Layout
+CREATE TABLE IF NOT EXISTS schema_version (
+    version INTEGER NOT NULL
 );
-CREATE TABLE traits (trait_name TEXT PRIMARY KEY, trait_value REAL);
-CREATE TABLE events (id INTEGER PRIMARY KEY, timestamp INTEGER, event_type TEXT, description TEXT);
-CREATE TABLE checkpoints (id INTEGER PRIMARY KEY, timestamp INTEGER, state_blob BLOB);
+
+-- Single active organism lineage record
+CREATE TABLE IF NOT EXISTS organism (
+    id                 INTEGER PRIMARY KEY CHECK (id = 1),
+    lineage_uuid       TEXT    NOT NULL,
+    generation         INTEGER NOT NULL DEFAULT 1,
+    archetype          INTEGER NOT NULL, -- 0: Quadruped, 1: Biped, 2: SymbiontCore
+    age_seconds        REAL    NOT NULL DEFAULT 0.0,
+    total_rebirths     INTEGER NOT NULL DEFAULT 0,
+    created_epoch_s    INTEGER NOT NULL
+);
+
+-- Atomic fast physiology + behaviour checkpoint (replaces v1 checkpoints)
+CREATE TABLE IF NOT EXISTS physiology_checkpoint (
+    id                    INTEGER PRIMARY KEY CHECK (id = 1),
+    timestamp_s           INTEGER NOT NULL,
+    energy_reserve        REAL    NOT NULL,
+    stamina               REAL    NOT NULL,
+    fatigue               REAL    NOT NULL,
+    arousal               REAL    NOT NULL,
+    allostatic_load       REAL    NOT NULL,
+    integrity             REAL    NOT NULL,
+    behaviour             INTEGER NOT NULL,
+    dwell_time_s          REAL    NOT NULL,
+    fatal_collapse_dwell  REAL    NOT NULL
+);
+
+-- Slow continuous physical build
+CREATE TABLE IF NOT EXISTS morphology_state (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    hypertrophy     REAL    NOT NULL,
+    resilience      REAL    NOT NULL
+);
+
+-- Constrained 4-axis trait specialization (sum <= 2.0)
+CREATE TABLE IF NOT EXISTS trait_profile (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    muscularity     REAL    NOT NULL,
+    hardiness       REAL    NOT NULL,
+    efficiency      REAL    NOT NULL,
+    sensitivity     REAL    NOT NULL
+);
+
+-- Contextual habituation baselines & EWMA expectancies (one row per HostContext)
+CREATE TABLE IF NOT EXISTS context_baselines (
+    context_id        INTEGER PRIMARY KEY,
+    baseline_cpu      REAL    NOT NULL,
+    baseline_ram      REAL    NOT NULL,
+    expectancy_ewma   REAL    NOT NULL,
+    exposure_count    INTEGER NOT NULL
+);
+
+-- Bounded 256-entry episodic ring buffer (oldest overwritten when count > 256)
+CREATE TABLE IF NOT EXISTS episodes (
+    slot_index        INTEGER PRIMARY KEY CHECK (slot_index >= 0 AND slot_index < 256),
+    timestamp_s       INTEGER NOT NULL,
+    context_id        INTEGER NOT NULL,
+    behaviour         INTEGER NOT NULL,
+    duration_s        REAL    NOT NULL,
+    avg_kinetic       REAL    NOT NULL,
+    peak_threat       REAL    NOT NULL,
+    energy_delta      REAL    NOT NULL,
+    integrity_delta   REAL    NOT NULL,
+    outcome_score     REAL    NOT NULL
+);
+
+-- Generational rebirth history (bounded archive, e.g. capped or pruned past 64 generations)
+CREATE TABLE IF NOT EXISTS lineage_archive (
+    generation        INTEGER PRIMARY KEY,
+    ended_epoch_s     INTEGER NOT NULL,
+    lifespan_s        REAL    NOT NULL,
+    cause_of_death    TEXT    NOT NULL,
+    final_hypertrophy REAL    NOT NULL,
+    final_resilience  REAL    NOT NULL,
+    muscularity       REAL    NOT NULL,
+    hardiness         REAL    NOT NULL,
+    efficiency        REAL    NOT NULL,
+    sensitivity       REAL    NOT NULL
+);
+
+-- Bounded diagnostic transition events (pruned to last 512 rows)
+CREATE TABLE IF NOT EXISTS events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp   INTEGER NOT NULL,
+    event_type  TEXT    NOT NULL,
+    description TEXT
+);
 ```
-
-## 10. Body, rendering and Qt/QML
-
-- **Fixed-capacity particle pool (`src/body/ParticleSystem.cpp`):** activate/deactivate entries via O(1) swap-with-last, no per-frame allocation (`kMaxParticles == 1000`). Active count obeys `budget.max_particles`.
-- **Visual form reflects real state:** active/exploring = larger size, orbiting particles, lively dance & patrol; stressed = contracted pulse, tremor, walking suppressed; dormant = compact, greyscale `ShaderEffect`, slow breathing, locomotion and timers stopped.
-- **View-layer animation & locomotion (`src/ui/`, `resources/qml/`):** `OrganismViewModel` exposes read-only snapshot `Q_PROPERTY`s plus view-layer `animState`, `animPulse`, `CharacterPanel` presets/custom local images (`QSettings`), and `LocomotionEngine` (autonomous desktop walking, procedural stride gait, velocity spring sway, cursor gaze, monitor-edge peek, and taskbar sitting) throttled to `budget.target_render_hz`. See [animation-spec.md](animation-spec.md).
-- **C++/QML boundary:** a narrow `QObject` ViewModel (`OrganismViewModel`) receives `std::shared_ptr<const OrganismSnapshot>` via `Qt::QueuedConnection`. QML never touches simulation objects, SQLite, or Windows sensor handles.
-
-## 11. Windows desktop integration
-
-- Transparent, frameless, always-on-top tool window (`Main.qml`); drag positioning with damped spring sway (`LocomotionEngine`).
-- Multi-monitor work-area awareness via Qt `Screen.desktopAvailable*` for autonomous desktop walking (`[M]` toggle), monitor-edge peek snapping, and taskbar-edge sitting.
-- Keyboard/mouse controls: `[C]` Companion Skin panel (`CharacterPanel.qml`), `[M]` Move toggle, `[D]` / right-click Developer Diagnostics overlay, `[Esc]` dismiss open panels.
-- Optional startup behaviour and click-through regions remain future enhancements.
-
-## 12. Sensor failure behaviour
-
-- Represent missing values with validity flags; never substitute zero.
-- Continue core operation without NVML/GPU.
-- Conservative fallback when critical telemetry is stale.
-- Rate-limit sensor-failure logs.
-- Test invalid, delayed and unavailable readings with synthetic telemetry.
-
-## 13. Controller overhead
-
-The controller must be cheaper than the work it controls: reuse observations, avoid per-tick allocation, no heavy inference in the critical loop, cap all workloads, make dormancy genuinely inexpensive.

@@ -6,27 +6,17 @@
 namespace prometheus::sensory {
 
 /**
- * @brief Background thread that samples a SensoryProvider at a configured
+ * @brief Background thread that samples a SensoryProvider at an adaptive
  *        interval and maintains a mutex-protected latest HostObservation.
  *
- * The simulation thread calls latest() without blocking on I/O. Staleness
- * detection lives here: an observation whose timestamp is older than
- * staleThresholdMs has cpu_valid and memory_valid forced false before it is
- * returned (missing data is never zero; stale ⇒ conservative invalid).
- *
- * For a SyntheticProvider the worker also calls advance() each tick so the
- * scripted curve progresses at the sampling rate.
- *
- * STATUS: TASK-2.1 (partial).
+ * Staleness detection ensures observations older than staleThresholdMs have
+ * their validity flags cleared (missing data is never zero).
  */
 class SensorWorker {
 public:
-    /// @param provider          the sensory source (real or synthetic).
-    /// @param sampleIntervalMs  how often the worker pulls a fresh sample.
-    /// @param staleThresholdMs  observations older than this are marked invalid.
     explicit SensorWorker(std::shared_ptr<SensoryProvider> provider,
-                           int sampleIntervalMs = 1000,
-                           int staleThresholdMs = 5000);
+                          int sampleIntervalMs = 1000,
+                          int staleThresholdMs = 5000);
     ~SensorWorker();
 
     SensorWorker(const SensorWorker&) = delete;
@@ -35,8 +25,9 @@ public:
     void start();
     void stop();
 
-    /// Thread-safe and non-blocking. Returns the latest observation, with
-    /// staleness applied (old timestamps ⇒ valid flags cleared).
+    /// Dynamically adjust polling interval (e.g. 500ms active, 5000ms dormant).
+    void setSampleIntervalMs(int intervalMs) noexcept;
+
     [[nodiscard]] common::HostObservation latest() const;
 
 private:

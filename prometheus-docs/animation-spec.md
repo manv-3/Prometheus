@@ -1,212 +1,107 @@
-# Animation System Specification
+# Procedural Embodiment & Animation Specification
 
-**Module:** UI (`src/ui/`, `resources/qml/`)  
-**Owner:** Developer C  
-**Status:** Implemented (Phase 1–5)  
-**Inspiration:** Mate-Engine (`shinyflvre/Mate-Engine`) — `AvatarAnimatorController.cs`, `AvatarLocomotionController.cs`, `AvatarSwayController.cs`, `AvatarMouseTracking.cs`, `AvatarHideHandler.cs`, `AvatarTaskbarController.cs`
-
----
-
-## Overview
-
-PROMETHEUS adds a Mate-Engine-inspired animation state machine layered entirely in the
-view tier. No simulation contracts (`OrganismState`, `ComputeBudget`, `OrganismSnapshot`)
-were modified. All animation logic is derived from values already present in
-`OrganismSnapshot` and expressed in two new ViewModel properties plus a dedicated QML
-component (`AnimationLayer.qml`).
+> **Status:**
+> - **Implemented Baseline (Phases 1–5):** Mate-Engine-inspired QML `AnimationLayer.qml`, static character SVGs (`CharacterPanel.qml`), and C++ `LocomotionEngine` (see §9 below).
+> - **Target v2 Redesign (Phase E3 Spec):** Replaces static SVG character skins and QML `Repeater` dot orbits with a **Qt 6 Scene Graph (`QSGGeometryNode`) Parametric Body Rig** driven continuously by `MorphologyParams`, `ParticleSystem`, and `RenderMode` (including **Adaptive Fullscreen Stealth**).
 
 ---
 
-## 1. `animState` Property
+## 1. Core Principle: Body as Continuous Biological History
 
-**Source:** `OrganismViewModel::animState()` (view-layer derived, no contract change)  
-**Type:** `QString`  
-**Updated:** Every `snapshotChanged()` signal (each sim tick)
-
-Maps `Behaviour × QualityTier` → a single animation key consumed by `AnimationLayer.qml`.
-
-| `Behaviour`   | `QualityTier` | `animState`         | Description |
-|---|---|---|---|
-| `Dormant`     | any           | `"dormant"`         | Minimal state, greyscale breathing |
-| `Resting`     | 0–1           | `"rest_deep"`       | Collapsed rest, slow recovery |
-| `Resting`     | 2–4           | `"rest_light"`      | Light rest, slight slouch |
-| `Idle`        | any           | `"idle"`            | Baseline equilibrium |
-| `Observing`   | any           | `"alert"`           | Upright, attentive posture |
-| `Exploring`   | 3–4           | `"explore_full"`    | Full-vitality dance pulse |
-| `Exploring`   | 0–2           | `"explore_lite"`    | Budget-capped light motion |
-| `Stressed`    | 0–1           | `"stressed_critical"` | Hunched tremor, critical |
-| `Stressed`    | 2–4           | `"stressed_mild"`   | Mild defensive posture |
-
-### Body Transform Targets per `animState`
-
-| `animState`         | Scale  | Rotation | Y-Offset |
-|---|---|---|---|
-| `dormant`           | 0.88   | 0°        | +4 px    |
-| `rest_deep`         | 0.92   | −3°       | +3 px    |
-| `rest_light`        | 0.96   | −1.5°     | +1.5 px  |
-| `idle`              | 1.00   | 0°        | 0 px     |
-| `alert`             | 1.03   | +2°       | −2 px    |
-| `explore_full`      | 1.07   | 0°        | −4 px    |
-| `explore_lite`      | 1.04   | 0°        | −2 px    |
-| `stressed_critical` | 0.94   | −4°       | +2 px    |
-| `stressed_mild`     | 0.97   | −2°       | +1 px    |
-| *(dragging)*        | 1.08   | +7°       | −6 px    |
+Static SVG skins (`cat`, `owl`, `fox`, `bot`, `slime`) decouple appearance from long-term biology. In the v2 Embodiment Engine:
+1. The organism selects one **Base Anatomical Archetype** (`BodyArchetype`) at genesis: **`Quadruped`**, **`Biped`**, or **`SymbiontCore`**.
+2. It **never swaps cosmetic skins at runtime**. Every visible change—muscle mass, armour plating, spine slump, dorsal spines, eye slit/dilation, core glow, and movement tension—is computed procedurally from `MorphologyParams` + `PhysiologyState` + `Behaviour`.
+3. Every visual feature obeys `ComputeBudget` (`RenderMode`, `rig_tessellation_lod`, `max_particles`, `target_render_hz`).
 
 ---
 
-## 2. `animPulse` Property
+## 2. Genesis Anatomical Archetypes & Procedural Rig Layers
 
-**Source:** `OrganismViewModel::animPulse()` (view-layer derived)  
-**Type:** `float` ∈ [0.0, 1.0]  
-**Formula:** `clamp(max(max(0, current − prev) × 5.0, max(0, current − trailingBaseline) × 4.0), 0.0, 1.0)` (suppressed to `0.0` on initial snapshot and when dormant)  
-**Mate-Engine analog:** Audio BPM peak detection → dance burst trigger
+Each archetype is assembled from five coupled procedural layers rendered inside a custom C++ `QQuickItem` (`OrganismBodyItem` using `QSGGeometryNode`):
 
-`animPulse` captures upward spikes in host pressure — both immediate step jumps and
-rapid ramps smoothed by the 1.0 s EMA filter at 30 Hz. When `animPulse > 0.3` (and not
-dormant), `AnimationLayer` fires a scale-burst animation (flinch: up to +12% scale over
-70 ms, then 350 ms decay back to baseline) and `pulseRing` flares its border width. This
-gives the organism a startled reaction to sudden host load increases — causal, testable,
-and isolated to the view layer.
+| Layer | `Quadruped` | `Biped` | `SymbiontCore` | Driven By (`MorphologyParams`) |
+|---|---|---|---|---|
+| **1. Core / Thorax** | Articulated ribcage/torso spline | Broadening chest/torso hull | Central multi-ring plasma nucleus | `torso_mass`, `core_pulse_hz` |
+| **2. Shoulders & Carapace** | Muscular forelimb shoulders + haunch plates | Deltoid/collar armour plates | Orbiting segmented carapace shields | `shoulder_flare`, `armour_density` |
+| **3. Appendages / Limbs** | 4-point articulated stride legs + counterbalance tail | Dual legs + clawed/articulated arms | Procedural harmonic tendrils / fins | `torso_mass`, `walkPhase`, `spine_hunch` |
+| **4. Dorsal Ridges / Crest** | Neck mane / spine spikes | Shoulder/brow energy crests | Radial corona spikes / vents | `ridge_extension`, `arousal` |
+| **5. Ocular Rig** | Dual predatory/curious eyes + brow slant | Visor eyes + dynamic slit aperture | Central mono-iris + focus ring | `eye_dilation`, `eye_slant`, gaze vector |
 
 ---
 
-## 3. Animation Phases
+## 3. Continuous Morphological & Behavioural Mapping
 
-### Phase 1 — Behaviour State Machine (`AnimationLayer.qml`)
-
-**Mate-Engine analog:** `AvatarAnimatorController.cs` FSM parameter → animator state
-
-Each `animState` value maps to body transform targets (`targetScale`, `targetRotation`,
-`targetYOffset`). Crossfading `Behavior {}` blocks on internal `_baseScale`,
-`_baseRotation`, and `_baseYOffset` properties blend smoothly between states before
-additive offsets are applied to `bodyScale`, `bodyRotation`, and `bodyYOffset` (applied
-to `catBody` via `scale`, `rotation`, and `transform: Translate`).
-
-**Crossfade duration by `QualityTier` / state** (Mate-Engine: `AnimationTransitionTime`):
-
-| Condition | Duration |
+| Condition | Procedural Deformation & Visual Response |
 |---|---|
-| Tier 0 (`Dormant`) | 0 ms (instant, `Behavior` disabled) |
-| Dragging (awake)   | 120 ms |
-| Tier 1 (`Critical`) | 150 ms |
-| Tier 2 (`Constrained`) | 300 ms |
-| Tier 3 (`Nominal`) | 500 ms |
-| Tier 4 (`Optimal`) | 700 ms |
-
-### Phase 2 — Pressure-Reactive Flinch
-
-When `vm.animPulse > 0.3` and organism is not dormant:
-- Scale burst: +(`animPulse × 0.12`) over 70 ms, decays in 350 ms (latches peak until cycle finishes or a higher spike arrives)
-- Stress ring flare: border width swells up to +(`animPulse × 8` px) over 80 ms, decays in 400 ms (when `vm.stress > 0.10`)
-
-### Phase 2b — Stress Tremor
-
-When `vm.stress > 0.75`, `vm.qualityTier >= 2`, not dormant, not dragging:
-- High-frequency rotation micro-jitter (±1.5° / ±0.8° at 60 ms steps with 400 ms pause)
-- Automatically resets to `0°` when stopped
-
-### Phase 3 — Exploration Dance Pulse
-
-When `vm.animState === "explore_full"`, not dormant, not dragging:
-- Rhythmic scale breathe: +0.04 / −0.02 / +0.02 / 0.00 over ~1.55 s loop
-- Mate-Engine analog: dance animation looping during audio-reactive mode
-
-### Phase 4 — Idle Sub-Cycle
-
-When `vm.animState === "idle"`, `vm.qualityTier >= 2`, not dormant, not dragging:
-- Randomised pause [2000–6000 ms] between micro-animations (Mate-Engine: `AnimationChangeTime`)
-- Sub-state A: gentle float-up (`−2.5 px`) + stretch scale swell (`+0.04`)
-- Sub-state B: subtle head-tilt (`0° → +3° → −2° → 0°`) while settling back to baseline
-- Re-rolls random pause after each cycle and resets offsets cleanly when interrupted
+| **`hypertrophy` grows** | Expands `torso_mass` and `shoulder_flare`, thickens limb capsules, sharpens silhouette angles—persists across sessions so a veteran organism visibly towers over a newborn |
+| **`energy_reserve` low (Starving)** | Narrows core volume (`torso_mass` shrinks toward `0.30`), dims core luminosity, slows blink & breathing rate |
+| **`fatigue` high** | Shifts `spine_hunch` negative (slumped center of gravity), lowers appendage lift, half-closes `eye_slant`, slows `LocomotionEngine` cadence |
+| **`resilience` high (Hormesis)** | Increases `armour_density` (distinct segmented shell border), darkens chitinous edge tint, damps startled flinch amplitude |
+| **`Overdrive` (Rage Mode)** | Positive predatory `spine_hunch`, max `shoulder_flare`, sharp extruded `ridge_extension`, narrowed fierce `eye_slant`, high-frequency `core_pulse_hz`, rapid inward/outward particle shock arcs |
+| **`Stressed` (Threatened)** | Defensive inward retraction (`shoulder_flare` pulls tight), high-frequency `tremor_amp` micro-jitter, crimson-amber vascular edge flash |
+| **`Observing` / `Foraging`** | Dilated `eye_dilation`, subtle `gazeLean` toward cursor/activity, gentle exploratory sway |
+| **`Dormant`** | `desaturation = 1.0`, retracted cocoon silhouette, sealed eyes, `0` particles, all `FrameAnimation` drivers halted |
 
 ---
 
-## 4. Drag Interaction
+## 4. Batched Particle Rendering (Fixing the v1 Particle Disconnect)
 
-**Mate-Engine analog:** Drag & drop cursor state → floating avatar animation
+In the v1 baseline, `src/body/ParticleSystem.cpp` updates up to 1,000 `Particle` positions/velocities in C++, while `Main.qml` ignores those coordinates and draws 12 QML `Rectangle`s.
 
-Tracked as `isDragging: bool` in `Main.qml` (pure QML, no C++), cleared on `onReleased`
-and `onCanceled`. When dragging (and awake):
-- Scale → 1.08
-- Rotation → +7°
-- Y-offset → −6 px
-- Transition → 120 ms crossfade
-- Particle orbit smoothly reverses direction from its current angle via `FrameAnimation`
+In v2:
+- `OrganismBodyItem::updatePaintNode()` renders active `ParticleSystem` slots `[0, activeCount())` via a **single batched `QSGGeometryNode`** (indexed triangle quads / point sprites) directly from the latest `OrganismSnapshot` particle buffer.
+- **Cost benefit:** 1 Scene Graph draw call for 300 particles consumes substantially less CPU and QML object memory than 12 separate QML `Item` delegates, while allowing behaviour-specific particle physics (`Foraging` ambient drift, `Overdrive` vortex/shock arcs, `Stressed` erratic sparks).
 
 ---
 
-## 5. Companion Character Selector (`CharacterPanel.qml`)
+## 5. Adaptive Fullscreen Stealth & Render LOD (`RenderMode`)
 
-**Mate-Engine analog:** Built-in / custom avatar selection while preserving the full
-animation pipeline.
+`Metabolism` (`ResourceManager`) pairs `QualityTier` with `RenderMode` to resolve the gaming vs. resource-survival paradox:
 
-- **Built-in presets (`OrganismViewModel::availableCharacters`):**
-  - `cat` — **Ember Cat** (`qrc:/Prometheus/resources/organism.svg`, default)
-  - `owl` — **Aegis Owl** (`qrc:/Prometheus/resources/characters/owl.svg`)
-  - `fox` — **Spark Fox** (`qrc:/Prometheus/resources/characters/fox.svg`)
-  - `bot` — **Atlas Bot** (`qrc:/Prometheus/resources/characters/bot.svg`)
-  - `slime` — **Nova Slime** (`qrc:/Prometheus/resources/characters/slime.svg`)
-- **Custom local asset:** Drag-and-drop a local `.svg`, `.png`, `.jpg`, `.jpeg`, `.webp`,
-  `.gif`, or `.bmp` file onto `CharacterPanel.qml` (`selectCustomCharacter`). Remote URLs
-  are rejected; missing custom files fall back to `"cat"` on startup.
-- **Persistence:** Saved via `QSettings` (`ui/characterId`, `ui/customCharacterPath`) in
-  the UI layer only — `MemoryManager` SQLite schema and simulation contracts are untouched.
-- **UX:** Toggle with **`C`** or the hover **`Chars [C]`** pill (or `"Switch Character [C]"`
-  in the diagnostics overlay). Opening the panel expands the window horizontally so the
-  live organism remains visible alongside the character cards.
-
----
-
-## 6. Phase 5 — Moving Animations & Desktop Locomotion (`LocomotionEngine`)
-
-Direct feature comparison against `shinyflvre/Mate-Engine` and how PROMETHEUS adapts each moving-animation system to stay budget-coupled and deterministic:
-
-| Mate-Engine Script | Mate-Engine Behaviour | PROMETHEUS Implementation |
+| `RenderMode` | Trigger Condition | Visual & CPU/GPU Behaviour |
 |---|---|---|
-| `AvatarLocomotionController.cs` | `SetWindowPos` horizontal patrols (`WalkLeft` / `WalkRight`), edge turnaround, random dwell timer | `LocomotionEngine` (`IdleWander` at Tier >= 2, `ExplorePatrol` scaled by `QualityTier` & `curiosity`), sub-pixel accumulator, screen-edge reversal, paused on hover/open panel/dormancy |
-| `Walk` `.anim` clips | Skeletal walk cycle left/right | `AnimationLayer.qml`: `walkPhase`-driven stride hop (`\|sin\|`), forward lean + waddle, bottom-anchored squash-and-stretch (`Scale`), smooth horizontal flip (`facingScaleX`), per-character personality (`cat`, `owl`, `fox`, `bot`, `slime`), dynamic ground shadow & trailing particle wake |
-| `AvatarSwayController.cs` | Damped harmonic spring pendulum driven by window drag velocity | `LocomotionEngine::updateSwaySpring()`: 2.6 Hz damped spring (`swayRotation`, `swayOffsetX`, `swayOffsetY`) during drag & release settle (Tier >= 2; exponential clamp at Tier 1) |
-| `AvatarMouseTracking.cs` | Head/spine/eyes smoothly rotate toward cursor | `LocomotionEngine` cursor gaze in `Observing` / `Idle` (Tier >= 2): clamped `gazeLean`, `gazeShiftX`, and cursor-facing flip in `Observing` |
-| `AvatarHideHandler.cs` | Snap/unsnap hysteresis near monitor left/right edges (`HideLeft` / `HideRight`) | `edgePeekSide` (`-1` / `+1`) snap (`<= 14 px`) and unsnap (`> 34 px`), tucks `34 px` past monitor edge with inward peek tilt (`±14°`) |
-| `AvatarTaskbarController.cs` | Sit on top of Windows taskbar (`isSitting`) | Detects `Screen.desktopAvailableTop + Screen.desktopAvailableHeight` work-area bottom (`isSitting`) in `Idle`/`Resting`; stands up automatically when `Exploring` patrols |
+| **`Full`** (`Tier 3–4`) | Desktop visible, host healthy | Smooth spline tessellation (`lod = 2`), vascular core pulse, full budgeted `ParticleSystem` draw, `20–30 Hz` |
+| **`Reduced`** (`Tier 1–2`) | Moderate/high host contention | Coarse polygon rig (`lod = 1` or `0`), vascular shader off, `0–60` particles, `5–12 Hz` |
+| **`CornerBadge`** | Fullscreen window active AND `gpu_3d_load < 0.85` and spare VRAM | Shrinks to unobtrusive minimal corner silhouette (`lod = 0`, `0` particles, `2–5 Hz`, no patrol locomotion) |
+| **`Stealth`** | Exclusive fullscreen (`QUNS_RUNNING_D3D_FULL_SCREEN`) OR (`is_fullscreen_any && gpu_3d_load >= 0.85`) OR `vram_pressure >= 0.85` | **Zero-Contention Render Suspend:** `target_render_hz = 0`, all QML animations & Scene Graph updates halted, window yields compositor surface (**~0% GPU overhead**). C++ Biology continues at `2–5 Hz`! |
+| **`DormantFrozen`** | `Behaviour::Dormant` | Cached static collapsed cocoon (`lod = 0`), greyscale, `target_render_hz = 0`, zero timers |
 
-### Budget & Dormancy Guarantees for Moving Animations
-
-- **Dormant / Tier 0:** Immediately halts walking, clears spring sway and gaze, disables `FrameAnimation` and the `250 ms` decision timer.
-- **Stressed / Resting:** Autonomous desktop walking and cursor gaze are suppressed so the organism stays still and conserves host resources.
-- **Render-budget pacing:** `Main.qml` throttles `locomotionFrameAnim` steps to `vm.targetRenderHz` (`ComputeBudget::target_render_hz`) when not actively dragged, and drops back to a `4 Hz` decision timer while stationary between strolls.
-- **Controls:** Toggle autonomous walking anytime with **`M`** or the hover **`Move [M]`** pill (persisted in `QSettings` as `ui/locomotionEnabled`).
+**Post-Game Emergence Animation:** The instant fullscreen occlusion ends (`Stealth → Full`/`Reduced`), the UI renders the organism's updated `MorphologyParams` immediately—e.g. visibly wider shoulders from newly accumulated `hypertrophy` and a rhythmic deep-breathing `Recovering` cooldown pulse as `arousal` and `stamina` stabilize.
 
 ---
 
-## 7. Files Changed
+## 6. Retaining & Coupling `LocomotionEngine`
 
-| File | Change |
-|---|---|
-| `include/prometheus/ui/LocomotionEngine.hpp` | **New** — pure C++20 deterministic locomotion, spring sway, gaze, edge-peek, and taskbar-sit engine |
-| `src/ui/LocomotionEngine.cpp` | **New** — implementation of `LocomotionEngine` |
-| `include/prometheus/ui/OrganismViewModel.hpp` | Added `animState`, `animPulse`, `targetRenderHz`, locomotion Q_PROPERTYs / slots, and character selection Q_PROPERTYs |
-| `src/ui/OrganismViewModel.cpp` | Implemented `computeAnimState()`, `computeAnimPulse()`, `stepLocomotion()`, character presets, custom file validation, and `QSettings` persistence |
-| `resources/qml/AnimationLayer.qml` | **New** — full animation & procedural gait state machine component |
-| `resources/qml/CharacterPanel.qml` | **New** — companion character picker panel with live previews and file drop zone |
-| `resources/qml/Main.qml` | Integrated `AnimationLayer`, `CharacterPanel`, locomotion loop, ground shadow, `[M]` toggle, drag spring sway, stress flare, `FrameAnimation` orbit, diag panel update |
-| `resources/characters/{owl,fox,bot,slime}.svg` | **New** — built-in vector character assets |
-| `CMakeLists.txt` | Registered `LocomotionEngine`, `AnimationLayer.qml`, `CharacterPanel.qml`, and character SVGs |
-| `tests/ui/test_locomotion_engine.cpp` | **New** — GoogleTest unit tests for locomotion determinism, Tier gating, edge turnaround, spring sway, edge-peek, taskbar-sit, and gaze |
-| `tests/ui/test_organism_viewmodel.cpp` | **New** — GoogleTest unit tests for `animState`, `animPulse`, locomotion integration, and character selection/persistence |
-| `tests/CMakeLists.txt` | Added `prometheus_ui_tests` target |
-| `prometheus-docs/animation-spec.md` | **This file** |
+The deterministic C++20 `LocomotionEngine` (`src/ui/LocomotionEngine.cpp`) remains core to physical desktop presence, updated with v2 biological coupling:
+- **Gait & Patrols:** `Foraging` uses calm steady pacing; `Exploring` uses energetic strides; `Overdrive` (when on visible desktop) uses heavy, low-stance prowling; `Stressed` / `Recovering` / `Dormant` / `CornerBadge` / `Stealth` suppress autonomous walking.
+- **Fatigue & Mass Coupling:** Stride frequency scales inversely with `fatigue` and `torso_mass`, while stride bounce amplitude and landing squash scale with `hypertrophy`.
+- **Preserved Interactions:** Velocity-reactive drag spring sway (`swayRotation`), cursor gaze tracking (`gazeLean` / `gazeShiftX`), monitor-edge peek (`edgePeekSide`), and taskbar-edge sitting (`isSitting`).
 
 ---
 
-## 8. NORTHSTAR Compliance
+## 7. Target v2 Rendering Files (Planned for Phase E3)
 
-| Rule | Status |
+- `include/prometheus/body/MorphologyRig.hpp` / `src/body/MorphologyRig.cpp` — pure C++20 procedural rig vertex & spline generator (`Quadruped`, `Biped`, `SymbiontCore`)
+- `include/prometheus/ui/OrganismBodyItem.hpp` / `src/ui/OrganismBodyItem.cpp` — `QQuickItem` + `QSGGeometryNode` batched body + particle renderer
+- `resources/qml/Main.qml` — updated transparent host window supporting `RenderMode::Stealth` suspension, `CornerBadge` layout, and Diagnostics overlay
+
+---
+
+## 8. NORTHSTAR Compliance (v2 Embodiment)
+
+| Rule | Guarantee |
 |---|---|
-| No decorative biology | Every animation state has a causal trigger from `Behaviour`, `QualityTier`, or pressure |
-| Bounded | All durations and pulse values are finite and clamped; no dynamic allocation in hot path |
-| Budget-driven | Crossfade duration and micro-animations gated on `qualityTier` |
-| Dormancy respected | `animPulse` suppressed, `Behavior` crossfades disabled, and non-dormant loops halted when dormant |
-| Deterministic | Driven by snapshot values; idle sub-cycle uses bounded `Math.random()` in view only |
-| No contract change | `animState` / `animPulse` are ViewModel-layer derived; `OrganismSnapshot` unchanged |
-| No new dependency | Pure QML `QtQuick` primitives + `Qt6::Test` in test target only |
+| **No decorative morphology** | Every rig parameter (`torso_mass`, `shoulder_flare`, `ridge_extension`, `eye_slant`, etc.) maps 1:1 to causal `BiologyEngine` state |
+| **Bounded geometry** | Fixed maximum vertex/index capacities per `rig_tessellation_lod` and fixed `HARD_MAX_PARTICLES` (`1000`); zero per-frame heap growth |
+| **Zero-Contention Gaming** | `RenderMode::Stealth` guarantees 0 Hz rendering and zero particles under saturated fullscreen 3D loads |
+| **Dormancy respected** | All `FrameAnimation` loops, locomotion ticks, and GPU passes halt cleanly in `DormantFrozen` |
+
+---
+
+## 9. Implemented Baseline Reference (Phases 1–5 Legacy Prototype)
+
+*The current compiled repository (`src/ui/`, `resources/qml/`) uses a transitional Mate-Engine-inspired QML layer prior to Phase E3:*
+- **`animState` & `animPulse` (`OrganismViewModel`):** Maps `Behaviour × QualityTier` to 9 string states (`"dormant"`, `"rest_deep"`, `"rest_light"`, `"idle"`, `"alert"`, `"explore_full"`, `"explore_lite"`, `"stressed_critical"`, `"stressed_mild"`) and converts upward `smoothed_pressure` spikes into a `[0, 1]` scale flinch.
+- **`AnimationLayer.qml`:** Applies crossfaded `targetScale`, `targetRotation`, `targetYOffset`, stress micro-jitter, exploration dance pulse, and randomized idle micro-cycles onto `catBody`.
+- **`CharacterPanel.qml` (`[C]`):** Provides 5 static SVGs (`cat`, `owl`, `fox`, `bot`, `slime`) and local file drop persisted in `QSettings` (`ui/characterId`). *(To be retired/superseded by genesis `BodyArchetype` procedural rendering in Phase E3.)*
+- **`LocomotionEngine` (`[M]`):** Implemented deterministic C++20 desktop patrol, 2.6 Hz damped spring drag sway, monitor edge-peek (`±14°`), taskbar sitting, and cursor gaze, throttled by `targetRenderHz` and gated by `vm.dormant`.

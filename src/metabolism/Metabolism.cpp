@@ -1,48 +1,62 @@
 #include "prometheus/metabolism/Metabolism.hpp"
+#include <algorithm>
+#include <cmath>
 
 namespace prometheus::metabolism {
-
-// ---------------------------------------------------------------------------
-// Real Metabolism implementation (TASK-2.2).
-//
-// The pressure → behaviour → budget → workload chain is completed here:
-//   1. Behaviour → target tier (qualitative mode)
-//   2. Smoothed pressure → secondary tier cap (defence-in-depth)
-//   3. Asymmetric pacing: degrade immediately, recover one tier per interval
-//   4. Hard-limit clamp as the LAST unconditional operation
-// ---------------------------------------------------------------------------
 
 Metabolism::Metabolism(const TierBudget& tiers, const MetabolismConfig& config) noexcept
     : tiers_(tiers)
     , config_(config)
 {}
 
-// ---- Behaviour → target tier mapping ----
-
 common::QualityTier Metabolism::behaviourToTier(common::Behaviour behaviour) noexcept {
     switch (behaviour) {
-        case common::Behaviour::Dormant:   return common::QualityTier::Tier0_Dormant;
-        case common::Behaviour::Stressed:  return common::QualityTier::Tier1_Critical;
-        case common::Behaviour::Resting:   return common::QualityTier::Tier2_Constrained;
-        case common::Behaviour::Idle:      return common::QualityTier::Tier3_Nominal;
-        case common::Behaviour::Observing: return common::QualityTier::Tier3_Nominal;
-        case common::Behaviour::Exploring: return common::QualityTier::Tier4_Optimal;
-        default:                           return common::QualityTier::Tier3_Nominal;
+        case common::Behaviour::Dormant:    return common::QualityTier::Tier0_Dormant;
+        case common::Behaviour::Stressed:   return common::QualityTier::Tier1_Critical;
+        case common::Behaviour::Recovering: return common::QualityTier::Tier2_Constrained;
+        case common::Behaviour::Foraging:   return common::QualityTier::Tier3_Nominal;
+        case common::Behaviour::Idle:       return common::QualityTier::Tier3_Nominal;
+        case common::Behaviour::Observing:  return common::QualityTier::Tier3_Nominal;
+        case common::Behaviour::Exploring:  return common::QualityTier::Tier4_Optimal;
+        case common::Behaviour::Overdrive:  return common::QualityTier::Tier4_Optimal;
+        default:                            return common::QualityTier::Tier3_Nominal;
     }
 }
 
-// ---- Pressure → tier cap (defence-in-depth) ----
-
-common::QualityTier Metabolism::pressureCapTier(float smoothedPressure) const noexcept {
-    // Higher pressure caps the tier lower. These thresholds are untuned.
-    if (smoothedPressure >= config_.pressureCapTier1) return common::QualityTier::Tier0_Dormant;
-    if (smoothedPressure >= config_.pressureCapTier2) return common::QualityTier::Tier1_Critical;
-    if (smoothedPressure >= config_.pressureCapTier3) return common::QualityTier::Tier2_Constrained;
-    if (smoothedPressure >= config_.pressureCapTier4) return common::QualityTier::Tier3_Nominal;
+common::QualityTier Metabolism::threatCapTier(float threatPressure) const noexcept {
+    if (!std::isfinite(threatPressure)) return common::QualityTier::Tier2_Constrained;
+    if (threatPressure >= config_.threatCapTier1) return common::QualityTier::Tier0_Dormant;
+    if (threatPressure >= config_.threatCapTier2) return common::QualityTier::Tier1_Critical;
+    if (threatPressure >= config_.threatCapTier3) return common::QualityTier::Tier2_Constrained;
+    if (threatPressure >= config_.threatCapTier4) return common::QualityTier::Tier3_Nominal;
     return common::QualityTier::Tier4_Optimal;
 }
 
-// ---- Tier → budget lookup ----
+common::QualityTier Metabolism::integrityCapTier(float integrity) noexcept {
+    if (!std::isfinite(integrity)) return common::QualityTier::Tier1_Critical;
+    if (integrity < 0.30f) return common::QualityTier::Tier1_Critical;
+    if (integrity < 0.55f) return common::QualityTier::Tier2_Constrained;
+    return common::QualityTier::Tier4_Optimal;
+}
+
+common::QualityTier Metabolism::selfOverheadCapTier(const common::HostObservation& host) const noexcept {
+    common::QualityTier cap = common::QualityTier::Tier4_Optimal;
+    if (host.self_cpu_pct.valid && std::isfinite(host.self_cpu_pct.value)) {
+        if (host.self_cpu_pct.value > config_.selfCpuSoftCapPct * 1.6f) {
+            cap = std::min(cap, common::QualityTier::Tier1_Critical);
+        } else if (host.self_cpu_pct.value > config_.selfCpuSoftCapPct) {
+            cap = std::min(cap, common::QualityTier::Tier2_Constrained);
+        }
+    }
+    if (host.self_private_ws_mb.valid && std::isfinite(host.self_private_ws_mb.value)) {
+        if (host.self_private_ws_mb.value > config_.selfMemorySoftCapMb * 1.5f) {
+            cap = std::min(cap, common::QualityTier::Tier1_Critical);
+        } else if (host.self_private_ws_mb.value > config_.selfMemorySoftCapMb) {
+            cap = std::min(cap, common::QualityTier::Tier2_Constrained);
+        }
+    }
+    return cap;
+}
 
 const common::ComputeBudget& Metabolism::tierToBudget(common::QualityTier tier) const noexcept {
     switch (tier) {
@@ -50,130 +64,169 @@ const common::ComputeBudget& Metabolism::tierToBudget(common::QualityTier tier) 
         case common::QualityTier::Tier1_Critical:    return tiers_.survival;
         case common::QualityTier::Tier2_Constrained: return tiers_.reduced;
         case common::QualityTier::Tier3_Nominal:     return tiers_.nominal;
-        case common::QualityTier::Tier4_Optimal:      return tiers_.optimal;
+        case common::QualityTier::Tier4_Optimal:     return tiers_.optimal;
         default:                                     return tiers_.nominal;
     }
 }
 
-// ---- Hard-limit clamp (always last, unconditional) ----
-
 common::ComputeBudget Metabolism::clampToHardLimits(const common::ComputeBudget& proposed) noexcept {
     common::ComputeBudget safe = proposed;
-    safe.max_particles    = std::min(safe.max_particles,    common::ComputeBudget::HARD_MAX_PARTICLES);
+    safe.max_particles    = std::min(safe.max_particles, common::ComputeBudget::HARD_MAX_PARTICLES);
     safe.target_sim_hz    = std::clamp(safe.target_sim_hz,
                                        common::ComputeBudget::HARD_MIN_SIM_HZ,
                                        common::ComputeBudget::HARD_MAX_SIM_HZ);
     safe.target_render_hz = std::clamp(safe.target_render_hz,
                                        common::ComputeBudget::HARD_MIN_RENDER_HZ,
                                        common::ComputeBudget::HARD_MAX_RENDER_HZ);
+    safe.rig_tessellation_lod = std::min<uint8_t>(safe.rig_tessellation_lod, 2);
     return safe;
 }
-
-// ---- setFixedTier (TASK-4.2) ----
 
 void Metabolism::setFixedTier(std::optional<common::QualityTier> tier) noexcept {
     fixedTier_ = tier;
     if (tier.has_value()) {
-        // Snap the internal tracker so currentTier() reports the pinned value
-        currentTier_    = *tier;
-        secondsInTier_  = 0.0f;
+        currentTier_   = *tier;
+        secondsInTier_ = 0.0f;
     }
 }
 
-// ---- Main calculation ----
-
 common::ComputeBudget Metabolism::calculate(
-    const common::HostObservation& /*host*/,
+    const common::HostObservation& host,
+    const common::EcologicalSignals& ecology,
     const common::OrganismState& organism,
-    float smoothedPressure,
-    float dt
-) noexcept {
-    // 1. Determine the target tier from behaviour
-    common::QualityTier behaviourTier = behaviourToTier(organism.current_behaviour);
-
-    // 2. Apply pressure cap (defence-in-depth — pressure can only lower the tier)
-    common::QualityTier pressureTier = pressureCapTier(smoothedPressure);
-    common::QualityTier targetTier = std::min(behaviourTier, pressureTier);
-
-    // 3. Advance time in current tier
-    if (dt > 0.0f) {
+    float dt) noexcept
+{
+    if (dt > 0.0f && std::isfinite(dt)) {
         secondsInTier_ += dt;
     }
 
-    // Fixed-complexity mode (TASK-4.2): bypass all adaptive logic
+    // Fixed-complexity baseline mode for benchmark comparisons
     if (fixedTier_.has_value()) {
         currentTier_ = *fixedTier_;
         return clampToHardLimits(tierToBudget(currentTier_));
     }
 
-    // 4. Asymmetric pacing (REQ-BUDGET-03)
+    // 1. Target tier constrained by behaviour, threat, integrity, and self-overhead
+    common::QualityTier targetTier = behaviourToTier(organism.current_behaviour);
+    targetTier = std::min(targetTier, threatCapTier(ecology.threat_pressure));
+    targetTier = std::min(targetTier, integrityCapTier(organism.physiology.integrity));
+    targetTier = std::min(targetTier, selfOverheadCapTier(host));
+
+    // 2. Asymmetric pacing: degrade immediately, recover one tier per dwell interval
     if (targetTier <= currentTier_) {
-        // Degrade: apply immediately (degrade fast)
-        currentTier_ = targetTier;
-        secondsInTier_ = 0.0f;
-    } else if (targetTier > currentTier_) {
-        // Recover: only one tier at a time, and only after the dwell interval
-        if (secondsInTier_ >= config_.tierRestoreIntervalSeconds) {
-            currentTier_ = static_cast<common::QualityTier>(
-                static_cast<uint8_t>(currentTier_) + 1
-            );
+        if (targetTier < currentTier_) {
             secondsInTier_ = 0.0f;
         }
-        // If dwell not satisfied, keep current tier (don't restore yet)
+        currentTier_ = targetTier;
+    } else if (secondsInTier_ >= config_.tierRestoreIntervalSeconds) {
+        currentTier_ = static_cast<common::QualityTier>(static_cast<uint8_t>(currentTier_) + 1);
+        secondsInTier_ = 0.0f;
     }
 
-    // 5. Look up the budget for the (possibly still-degrading) current tier
     common::ComputeBudget budget = tierToBudget(currentTier_);
 
-    // 6. Hard-limit clamp — ALWAYS the last unconditional operation
+    // 3. Adaptive Fullscreen Stealth & GPU Contention Guard
+    if (organism.current_behaviour == common::Behaviour::Dormant ||
+        currentTier_ == common::QualityTier::Tier0_Dormant) {
+        budget.render_mode          = common::RenderMode::DormantFrozen;
+        budget.target_render_hz     = 0;
+        budget.max_particles        = 0;
+        budget.rig_tessellation_lod = 0;
+        budget.enable_vascular_glow = false;
+        budget.enable_locomotion    = false;
+        return clampToHardLimits(budget);
+    }
+
+    const bool gpuSaturated = host.gpu.has_value() &&
+        ((std::isfinite(host.gpu->engine_3d_load) && host.gpu->engine_3d_load >= config_.stealthGpuSaturationThreshold) ||
+         (std::isfinite(host.gpu->vram_pressure) && host.gpu->vram_pressure >= config_.stealthGpuSaturationThreshold));
+
+    const bool triggerStealth =
+        host.is_fullscreen_exclusive ||
+        (host.is_fullscreen_any && (gpuSaturated || !config_.allowCornerBadgeInLightFullscreen));
+
+    if (triggerStealth) {
+        // Yield 100% GPU rendering while letting C++ biology run lean at 2-5 Hz
+        budget.render_mode          = common::RenderMode::Stealth;
+        budget.target_render_hz     = 0;
+        budget.target_sim_hz        = std::min(budget.target_sim_hz, 5u);
+        budget.max_particles        = 0;
+        budget.rig_tessellation_lod = 0;
+        budget.enable_vascular_glow = false;
+        budget.enable_complex_physics = false;
+        budget.enable_locomotion    = false;
+    } else if (host.is_fullscreen_any && config_.allowCornerBadgeInLightFullscreen) {
+        budget.render_mode          = common::RenderMode::CornerBadge;
+        budget.target_render_hz     = std::min(budget.target_render_hz, 5u);
+        budget.target_sim_hz        = std::min(budget.target_sim_hz, 10u);
+        budget.max_particles        = 0;
+        budget.rig_tessellation_lod = 0;
+        budget.enable_vascular_glow = false;
+        budget.enable_locomotion    = false;
+    } else if (gpuSaturated) {
+        // Windowed GPU saturation: drop visual embellishments sharply
+        budget.render_mode          = common::RenderMode::Reduced;
+        budget.target_render_hz     = std::min(budget.target_render_hz, 12u);
+        budget.max_particles        = std::min(budget.max_particles, 40u);
+        budget.rig_tessellation_lod = 1;
+        budget.enable_vascular_glow = false;
+    }
+
     return clampToHardLimits(budget);
 }
 
-// ---- Default tier table ----
-
 TierBudget Metabolism::defaultTiers() noexcept {
-    // All values are initial, untuned placeholders.
     TierBudget t;
 
-    // Tier 0 — Dormant
-    t.dormant.tier             = common::QualityTier::Tier0_Dormant;
-    t.dormant.max_particles    = 5;
-    t.dormant.target_sim_hz    = 1;
-    t.dormant.target_render_hz = 1;
-    t.dormant.enable_complex_physics   = false;
-    t.dormant.enable_secondary_effects = false;
+    t.dormant.tier                   = common::QualityTier::Tier0_Dormant;
+    t.dormant.render_mode            = common::RenderMode::DormantFrozen;
+    t.dormant.max_particles          = 0;
+    t.dormant.target_sim_hz          = 1;
+    t.dormant.target_render_hz       = 0;
+    t.dormant.rig_tessellation_lod   = 0;
+    t.dormant.enable_complex_physics = false;
+    t.dormant.enable_vascular_glow   = false;
+    t.dormant.enable_locomotion      = false;
 
-    // Tier 1 — Critical (Survival)
-    t.survival.tier             = common::QualityTier::Tier1_Critical;
-    t.survival.max_particles    = 20;
-    t.survival.target_sim_hz    = 5;
-    t.survival.target_render_hz = 5;
-    t.survival.enable_complex_physics   = false;
-    t.survival.enable_secondary_effects = false;
+    t.survival.tier                   = common::QualityTier::Tier1_Critical;
+    t.survival.render_mode            = common::RenderMode::Reduced;
+    t.survival.max_particles          = 15;
+    t.survival.target_sim_hz          = 5;
+    t.survival.target_render_hz       = 5;
+    t.survival.rig_tessellation_lod   = 0;
+    t.survival.enable_complex_physics = false;
+    t.survival.enable_vascular_glow   = false;
+    t.survival.enable_locomotion      = false;
 
-    // Tier 2 — Constrained (Reduced)
-    t.reduced.tier             = common::QualityTier::Tier2_Constrained;
-    t.reduced.max_particles    = 60;
-    t.reduced.target_sim_hz    = 12;
-    t.reduced.target_render_hz = 12;
-    t.reduced.enable_complex_physics   = false;
-    t.reduced.enable_secondary_effects = false;
+    t.reduced.tier                   = common::QualityTier::Tier2_Constrained;
+    t.reduced.render_mode            = common::RenderMode::Reduced;
+    t.reduced.max_particles          = 50;
+    t.reduced.target_sim_hz          = 12;
+    t.reduced.target_render_hz       = 12;
+    t.reduced.rig_tessellation_lod   = 1;
+    t.reduced.enable_complex_physics = false;
+    t.reduced.enable_vascular_glow   = false;
+    t.reduced.enable_locomotion      = true;
 
-    // Tier 3 — Nominal
-    t.nominal.tier             = common::QualityTier::Tier3_Nominal;
-    t.nominal.max_particles    = 150;
-    t.nominal.target_sim_hz    = 20;
-    t.nominal.target_render_hz = 20;
-    t.nominal.enable_complex_physics   = true;
-    t.nominal.enable_secondary_effects = false;
+    t.nominal.tier                   = common::QualityTier::Tier3_Nominal;
+    t.nominal.render_mode            = common::RenderMode::Full;
+    t.nominal.max_particles          = 140;
+    t.nominal.target_sim_hz          = 20;
+    t.nominal.target_render_hz       = 20;
+    t.nominal.rig_tessellation_lod   = 2;
+    t.nominal.enable_complex_physics = true;
+    t.nominal.enable_vascular_glow   = true;
+    t.nominal.enable_locomotion      = true;
 
-    // Tier 4 — Optimal (Thriving)
-    t.optimal.tier             = common::QualityTier::Tier4_Optimal;
-    t.optimal.max_particles    = 300;
-    t.optimal.target_sim_hz    = 30;
-    t.optimal.target_render_hz = 30;
-    t.optimal.enable_complex_physics   = true;
-    t.optimal.enable_secondary_effects = true;
+    t.optimal.tier                   = common::QualityTier::Tier4_Optimal;
+    t.optimal.render_mode            = common::RenderMode::Full;
+    t.optimal.max_particles          = 280;
+    t.optimal.target_sim_hz          = 30;
+    t.optimal.target_render_hz       = 30;
+    t.optimal.rig_tessellation_lod   = 2;
+    t.optimal.enable_complex_physics = true;
+    t.optimal.enable_vascular_glow   = true;
+    t.optimal.enable_locomotion      = true;
 
     return t;
 }
